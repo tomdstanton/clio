@@ -1,575 +1,75 @@
+r"""Stateless `annotationlib`-powered signature, docstring, and `@dataclass` introspection (`DocstringParser`)."""
+
 import annotationlib
 import dataclasses
-import enum
 import inspect
-import os
 import re
 import types
 from abc import ABC
-from annotationlib import Format, ForwardRef, type_repr
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from collections.abc import Set as AbstractSet
+from annotationlib import Format, ForwardRef
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from inspect import Parameter, Signature, _ParameterKind
-from typing import Annotated, Any, ClassVar, Literal, Self, TypeAliasType, Union, get_args, get_origin
+from inspect import Parameter, Signature
+from typing import Any, ClassVar
 
-from clio.agent import serialize_for_json
-
-
-def _parse_bool(value: str) -> bool:
-    r"""Parse a CLI or environment string token into a boolean value.
-
-    Args:
-        value (str): Raw string token from the command line or environment.
-
-    Returns:
-        bool: Parsed boolean value.
-
-    Raises:
-        ValueError: If `value` cannot be interpreted as a boolean.
-    """
-    match value.strip().lower():
-        case "1" | "true" | "t" | "yes" | "y" | "on":
-            return True
-        case "0" | "false" | "f" | "no" | "n" | "off":
-            return False
-        case _:
-            raise ValueError(f"invalid boolean value: {value!r}")
-
-
-def _substitute_type_params(tp_expr: Any, param_map: Mapping[Any, Any]) -> Any:
-    r"""Substitute PEP 695 generic type parameters inside an alias value expression."""
-    if not param_map:
-        return tp_expr
-    if tp_expr in param_map:
-        return param_map[tp_expr]
-
-    origin = get_origin(tp_expr)
-    if origin is None:
-        return tp_expr
-
-    args = get_args(tp_expr)
-    if not args:
-        return tp_expr
-
-    if origin is Annotated:
-        base_sub = _substitute_type_params(args[0], param_map)
-        return Annotated[(base_sub, *args[1:])]  # type: ignore[valid-type]
-
-    if origin in (types.UnionType, Union):
-        sub_args = [_substitute_type_params(a, param_map) for a in args]
-        acc = sub_args[0]
-        for nxt in sub_args[1:]:
-            acc = acc | nxt
-        return acc
-
-    sub_tuple = tuple(Ellipsis if a is Ellipsis else _substitute_type_params(a, param_map) for a in args)
-    try:
-        return origin[sub_tuple[0] if len(sub_tuple) == 1 else sub_tuple]
-    except TypeError:
-        return tp_expr
-
-
-def _eval_forward_ref(ref: ForwardRef, owner: Any = None) -> Any:
-    r"""Evaluate a Python 3.14 `ForwardRef` using `Format.FORWARDREF` without raising `NameError`."""
-    try:
-        return ref.evaluate(owner=owner, format=Format.FORWARDREF)
-    except NameError, AttributeError, TypeError, SyntaxError:
-        return ref
-
-
-def _coerce_scalar(raw: Any, target_ann: Any, param_name: str) -> Any:
-    r"""Coerce a single scalar value according to `target_ann`."""
-    if isinstance(target_ann, TypeAliasType):
-        target_ann, _, _ = DocstringParser._unwrap_annotation(target_ann)
-
-    origin = get_origin(target_ann)
-    if origin is Annotated:
-        target_ann = get_args(target_ann)[0]
-        origin = get_origin(target_ann)
-
-    if target_ann is bool:
-        return raw if isinstance(raw, bool) else _parse_bool(str(raw))
-
-    if origin is Literal:
-        choices = list(get_args(target_ann))
-        coerced = raw
-        if choices:
-            choice_types = {type(c) for c in choices}
-            if len(choice_types) == 1:
-                only_type = next(iter(choice_types))
-                if only_type is bool:
-                    coerced = raw if isinstance(raw, bool) else _parse_bool(str(raw))
-                elif not isinstance(raw, only_type):
-                    coerced = only_type(raw)
-            elif isinstance(raw, str):
-                for c in choices:
-                    if str(c) == raw:
-                        coerced = c
-                        break
-        if coerced not in choices:
-            raise ValueError(f"Invalid choice {raw!r} for '{param_name}' (choose from {choices})")
-        return coerced
-
-    if isinstance(target_ann, type) and issubclass(target_ann, enum.Enum):
-        if isinstance(raw, target_ann):
-            return raw
-        for member in target_ann:
-            if raw == member.value or str(raw) == str(member.value):
-                return member
-        if isinstance(raw, str):
-            for member in target_ann:
-                if member.name == raw or member.name.lower() == raw.lower():
-                    return member
-        valid = [m.value for m in target_ann]
-        raise ValueError(f"Invalid choice {raw!r} for '{param_name}' (choose from {valid})")
-
-    if (
-        target_ann not in (inspect.Parameter.empty, Any, object)
-        and origin is None
-        and not isinstance(target_ann, ForwardRef)
-        and callable(target_ann)
-    ):
-        if isinstance(target_ann, type) and isinstance(raw, target_ann):
-            return raw
-        return target_ann(raw)
-
-    return raw
+from clio.arg import Arg, ParameterSpec
 
 
 @dataclass(frozen=True, slots=True)
-class Arg:
-    r"""Immutable CLI parameter metadata for `typing.Annotated[T, Arg(...)]`.
+class DataclassTree:
+    r"""Immutable blueprint of an unpacked `@dataclass` with disambiguated CLI parameter names."""
 
-    Enables declarative configuration of short flags, help descriptions, metavars,
-    explicit choices, environment variable fallbacks, and positional vs. option
-    overrides directly inside Python 3.14 type annotations inspected by `annotationlib`.
-
-    Attributes:
-        short (str | Sequence[str]): Short flag(s) or custom option aliases (e.g. `"-w"` or `("-w", "--num-workers")`).
-        help (str): Explicit help description (overrides docstring `Args:` entry when non-empty).
-        metavar (str | None): Custom placeholder name in usage and help output.
-        choices (Sequence[Any] | None): Explicit allowed argument values.
-        env (str | None): Environment variable name used as a fallback default if set in `os.environ`.
-        positional (bool | None): Force positional (`True`) or `--flag` option (`False`) regardless of default value.
-        group (str | None): Named help panel / Markdown table group (e.g. `"Network"` or `"Authentication"`).
-    """
-
-    short: str | Sequence[str] = ()
-    help: str = ""
-    metavar: str | None = None
-    choices: Sequence[Any] | None = None
-    env: str | None = None
-    positional: bool | None = None
-    group: str | None = None
-
-    @property
-    def short_flags(self) -> tuple[str, ...]:
-        r"""Normalized tuple of short or custom option flags."""
-        if isinstance(self.short, str):
-            return (self.short,) if self.short else ()
-        return tuple(flag for flag in self.short if flag)
-
-    def merge(self, other: Self) -> Self:
-        r"""Merge two `Arg` specifications, allowing `other` to override non-empty fields.
-
-        Args:
-            other (Self): Higher-priority `Arg` metadata specification.
-
-        Returns:
-            Self: Combined `Arg` instance.
-        """
-        merged_short = (*self.short_flags, *(f for f in other.short_flags if f not in self.short_flags))
-        return type(self)(
-            short=merged_short,
-            help=other.help or self.help,
-            metavar=other.metavar if other.metavar is not None else self.metavar,
-            choices=other.choices if other.choices is not None else self.choices,
-            env=other.env if other.env is not None else self.env,
-            positional=other.positional if other.positional is not None else self.positional,
-            group=other.group if other.group is not None else self.group,
-        )
+    param_name: str
+    dc_cls: type[Any]
+    field_map: tuple[tuple[str, str], ...] = ()
+    nested: tuple[DataclassTree, ...] = ()
+    required_fields: tuple[tuple[str, str], ...] = ()
+    optional_none: bool = False
+    is_positional_only: bool = False
+    default_instance: Any = None
 
 
 @dataclass(frozen=True, slots=True)
-class ParameterSpec:
-    r"""Immutable introspected metadata for a single callable, `@dataclass`, or `__init__` parameter.
+class CompiledSpecs:
+    r"""Immutable compiled parameter specifications and unpacked `@dataclass` trees for a callable or command."""
 
-    Attributes:
-        name (str): Parameter identifier name.
-        annotation (Any): Resolved type annotation (unwrapped from `Annotated`, `TypeAliasType`, and optional union).
-        default (Any): Default parameter value, or `inspect.Parameter.empty`.
-        docstring (str): Resolved help description from `Arg.help`, field metadata, or docstring.
-        is_optional (bool): Whether parameter accepts `None` or has a default value.
-        kind (inspect._ParameterKind): Parameter binding kind (positional, keyword-only, etc.).
-        arg_meta (Arg | None): Optional `Annotated[T, Arg(...)]` CLI metadata descriptor.
-    """
+    specs: tuple[ParameterSpec, ...] = ()
+    pos_params: tuple[str, ...] = ()
+    kw_params: tuple[str, ...] = ()
+    dc_trees: tuple[DataclassTree, ...] = ()
+    self_dc_tree: DataclassTree | None = None
+    init_only_names: frozenset[str] = frozenset()
+    skip_init_fields: frozenset[str] = frozenset()
+    has_var_kw: bool = False
+    is_async: bool = False
 
-    name: str
-    annotation: Any
-    default: Any = Parameter.empty
-    docstring: str = ""
-    is_optional: bool = False
-    kind: _ParameterKind = Parameter.POSITIONAL_OR_KEYWORD
-    arg_meta: Arg | None = None
 
-    @property
-    def has_default(self) -> bool:
-        r"""Whether the parameter defines a default value."""
-        return self.default is not inspect.Parameter.empty
+@dataclass(slots=True)
+class _PendingLeaf:
+    r"""Internal mutable parameter candidate used during command-wide disambiguation."""
 
-    @property
-    def is_positional(self) -> bool:
-        r"""Whether the parameter maps to a positional CLI argument."""
-        if self.arg_meta is not None:
-            if self.arg_meta.positional is not None:
-                return self.arg_meta.positional
-            if self.arg_meta.short_flags:
-                return False
-        return not self.has_default and self.kind in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        )
+    base_spec: ParameterSpec
+    field_name: str
+    is_unpacked: bool
+    path_segments: tuple[str, ...]
+    explicit_segments: tuple[str, ...]
+    originally_required: bool
+    source: str = "call"
+    final_name: str = ""
+    final_spec: ParameterSpec | None = None
 
-    @property
-    def flag_name(self) -> str:
-        r"""Primary CLI argument or `--kebab-case` option flag name."""
-        return self.name if self.is_positional else f"--{self.name.replace('_', '-')}"
 
-    @property
-    def option_flags(self) -> tuple[str, ...]:
-        r"""All CLI flag strings (including short flags from `Arg.short`)."""
-        if self.is_positional:
-            return (self.name,)
-        primary = self.flag_name
-        if self.arg_meta is None or not self.arg_meta.short_flags:
-            return (primary,)
-        flags = list(self.arg_meta.short_flags)
-        if primary not in flags:
-            flags.append(primary)
-        return tuple(flags)
+@dataclass(slots=True)
+class _PendingDcNode:
+    r"""Internal mutable dataclass tree node assembled before command-wide disambiguation."""
 
-    @property
-    def negated_flag(self) -> str | None:
-        r"""Negated `--no-<name>` option flag for non-positional boolean parameters, or `None`."""
-        if self.annotation is bool and not self.is_positional:
-            return f"--no-{self.name.replace('_', '-')}"
-        return None
-
-    @property
-    def show_negated_in_help(self) -> bool:
-        r"""Whether `--no-<name>` should be displayed alongside `--<name>` in help output."""
-        return self.negated_flag is not None and (not self.has_default or self.default is not False)
-
-    @property
-    def type_label(self) -> str:
-        r"""Human-readable representation of the parameter's annotation via `annotationlib.type_repr`."""
-        if self.annotation is inspect.Parameter.empty:
-            return "str"
-        if isinstance(self.annotation, ForwardRef):
-            return self.annotation.__forward_arg__
-        return type_repr(self.annotation)
-
-    @property
-    def choices_tuple(self) -> tuple[Any, ...] | None:
-        r"""Tuple of allowed choice values if constrained by `Arg.choices`, `Literal`, or `Enum`."""
-        if self.arg_meta is not None and self.arg_meta.choices is not None:
-            return tuple(self.arg_meta.choices)
-
-        ann = self.annotation
-        origin = get_origin(ann)
-        if origin is Literal:
-            return tuple(get_args(ann))
-        if isinstance(ann, type) and issubclass(ann, enum.Enum):
-            return tuple(member.value for member in ann)
-
-        if origin in (list, set, Sequence, Iterable, AbstractSet) or (
-            origin is tuple and (not get_args(ann) or Ellipsis in get_args(ann))
-        ):
-            item_args = get_args(ann)
-            if item_args:
-                item_ann = item_args[0]
-                if get_origin(item_ann) is Literal:
-                    return tuple(get_args(item_ann))
-                if isinstance(item_ann, type) and issubclass(item_ann, enum.Enum):
-                    return tuple(member.value for member in item_ann)
-
-        return None
-
-    @property
-    def is_variadic_collection(self) -> bool:
-        r"""Whether the parameter accepts a variable-length sequence of CLI tokens."""
-        ann = self.annotation
-        origin = get_origin(ann)
-        if origin in (list, set, Sequence, Iterable, AbstractSet) or ann in (list, set):
-            return True
-        if ann is tuple:
-            return True
-        if origin is tuple:
-            args = get_args(ann)
-            return not args or (len(args) == 2 and args[1] is Ellipsis)
-        return False
-
-    @property
-    def fixed_tuple_types(self) -> tuple[Any, ...] | None:
-        r"""Element types when `annotation` is a fixed-length `tuple[T1, T2, ...]`, else `None`."""
-        ann = self.annotation
-        if get_origin(ann) is tuple:
-            args = get_args(ann)
-            if args and not (len(args) == 2 and args[1] is Ellipsis):
-                if args == ((),):
-                    return ()
-                return tuple(args)
-        return None
-
-    @property
-    def token_arity(self) -> tuple[int, int | None]:
-        r"""Return `(min_tokens, max_tokens)` consumed per occurrence (`None` max means unbounded)."""
-        if self.annotation is bool and not self.is_positional:
-            return (0, 0)
-        fixed = self.fixed_tuple_types
-        if fixed is not None:
-            n = len(fixed)
-            return (n, n)
-        if self.is_variadic_collection:
-            min_tok = 0 if (self.has_default or not self.is_required) else 1
-            return (min_tok, None)
-        return (1, 1)
-
-    @property
-    def group(self) -> str | None:
-        r"""Named help panel / Markdown table group from `Arg.group`, or `None`."""
-        if self.arg_meta is not None and self.arg_meta.group:
-            return self.arg_meta.group
-        return None
-
-    @staticmethod
-    def _scalar_badge(ann: Any) -> str:
-        r"""Format a concise uppercase terminal type badge for a scalar annotation."""
-        if ann is inspect.Parameter.empty or ann is str or ann in (Any, object):
-            return "TEXT"
-        if ann is int:
-            return "INT"
-        if ann is float:
-            return "FLOAT"
-        if ann is bool:
-            return "BOOL"
-        if isinstance(ann, type) and issubclass(ann, os.PathLike):
-            return "PATH"
-        if ann is dict or get_origin(ann) in (dict, Mapping):
-            return "KEY=VAL"
-        if isinstance(ann, ForwardRef):
-            return ann.__forward_arg__.upper()
-        return type_repr(ann).upper()
-
-    @property
-    def badge_label(self) -> str:
-        r"""Concise type or choices badge rendered in multi-column `--help` panels."""
-        if not self.is_positional and self.annotation is bool:
-            return ""
-        if self.arg_meta is not None and self.arg_meta.metavar is not None:
-            return self.arg_meta.metavar
-        choices = self.choices_tuple
-        if choices is not None:
-            return "{" + "|".join(str(c) for c in choices) + "}"
-        fixed = self.fixed_tuple_types
-        if fixed is not None and fixed:
-            return " ".join(self._scalar_badge(t) for t in fixed)
-        if self.is_variadic_collection:
-            elem_args = get_args(self.annotation)
-            elem = self._scalar_badge(elem_args[0]) if elem_args else "TEXT"
-            return f"{elem}..."
-        return self._scalar_badge(self.annotation)
-
-    @property
-    def metavar_label(self) -> str:
-        r"""Placeholder label rendered in usage and option help columns."""
-        if self.arg_meta is not None and self.arg_meta.metavar is not None:
-            return self.arg_meta.metavar
-        choices = self.choices_tuple
-        if choices is not None:
-            return "{" + ",".join(str(c) for c in choices) + "}"
-        fixed = self.fixed_tuple_types
-        if fixed is not None and fixed:
-            base = self.name.upper()
-            return " ".join(f"{base}{i + 1}" for i in range(len(fixed)))
-        return self.name.upper()
-
-    @property
-    def is_required(self) -> bool:
-        r"""Whether this parameter is required when invoking the command."""
-        if self.has_default:
-            return False
-        if self.arg_meta is not None and self.arg_meta.env and self.arg_meta.env in os.environ:
-            return False
-        return True
-
-    def _coerce_env_value(self, raw_env: str) -> Any:
-        r"""Convert a raw environment variable string according to `self.annotation`."""
-        return self.coerce_value(raw_env)
-
-    @classmethod
-    def _annotation_to_json_schema(cls, ann: Any) -> dict[str, Any]:
-        r"""Map a resolved Python type annotation to a JSON Schema Draft 2020-12 property fragment."""
-        if isinstance(ann, TypeAliasType) or isinstance(get_origin(ann), TypeAliasType):
-            ann, _, _ = DocstringParser._unwrap_annotation(ann)
-
-        if ann is inspect.Parameter.empty or ann in (Any, object) or isinstance(ann, ForwardRef):
-            return {"type": "string"}
-
-        origin = get_origin(ann)
-        if origin is Annotated:
-            return cls._annotation_to_json_schema(get_args(ann)[0])
-
-        if origin in (types.UnionType, Union):
-            non_none = [a for a in get_args(ann) if a is not type(None)]
-            if len(non_none) == 1:
-                return cls._annotation_to_json_schema(non_none[0])
-            return {"anyOf": [cls._annotation_to_json_schema(a) for a in non_none]}
-
-        if origin is Literal:
-            choices = list(get_args(ann))
-            schema: dict[str, Any] = {"enum": [serialize_for_json(c) for c in choices]}
-            choice_types = {type(c) for c in choices}
-            if len(choice_types) == 1:
-                only_type = next(iter(choice_types))
-                type_schema = cls._annotation_to_json_schema(only_type)
-                if "type" in type_schema:
-                    schema["type"] = type_schema["type"]
-            return schema
-
-        if origin is tuple:
-            args = get_args(ann)
-            if args and not (len(args) == 2 and args[1] is Ellipsis):
-                if args == ((),):
-                    return {"type": "array", "maxItems": 0}
-                prefix = [cls._annotation_to_json_schema(a) for a in args]
-                return {
-                    "type": "array",
-                    "prefixItems": prefix,
-                    "minItems": len(prefix),
-                    "maxItems": len(prefix),
-                }
-            items_schema = cls._annotation_to_json_schema(args[0]) if args else {"type": "string"}
-            return {"type": "array", "items": items_schema}
-
-        if origin in (list, set, Sequence, Iterable, AbstractSet) or ann in (list, tuple, set):
-            item_args = get_args(ann)
-            items_schema = cls._annotation_to_json_schema(item_args[0]) if item_args else {"type": "string"}
-            return {"type": "array", "items": items_schema}
-
-        if origin in (dict, Mapping) or ann in (dict, Mapping):
-            return {"type": "object"}
-
-        match ann:
-            case _ if ann is bool:
-                return {"type": "boolean"}
-            case _ if ann is int:
-                return {"type": "integer"}
-            case _ if ann is float:
-                return {"type": "number"}
-            case _ if ann is str:
-                return {"type": "string"}
-            case type() if issubclass(ann, os.PathLike):
-                return {"type": "string", "format": "path"}
-            case type() if issubclass(ann, enum.Enum):
-                return {"type": "string", "enum": [serialize_for_json(e.value) for e in ann]}
-            case _:
-                return {"type": "string"}
-
-    def to_json_schema(self) -> dict[str, Any]:
-        r"""Compile parameter specification into a JSON Schema property definition.
-
-        Includes `description`, `default`, `enum` choices, and `x-clio-*` CLI binding metadata.
-
-        Returns:
-            dict[str, Any]: JSON Schema property dictionary for this parameter.
-        """
-        schema = self._annotation_to_json_schema(self.annotation)
-        meta = self.arg_meta
-
-        if meta is not None and meta.choices is not None:
-            schema["enum"] = [serialize_for_json(c) for c in meta.choices]
-
-        if self.docstring:
-            schema["description"] = self.docstring
-
-        if self.has_default and self.default is not None:
-            schema["default"] = serialize_for_json(self.default)
-
-        if self.is_positional:
-            schema["x-clio-positional"] = True
-        else:
-            schema["x-clio-flags"] = list(self.option_flags)
-
-        if meta is not None and meta.env:
-            schema["x-clio-env"] = meta.env
-
-        return schema
-
-    def coerce_value(self, value: Any) -> Any:
-        r"""Validate and coerce a raw CLI token, env string, JSON, or Python value into `self.annotation`.
-
-        Args:
-            value (Any): Raw input value or sequence of tokens.
-
-        Returns:
-            Any: Coerced Python value matching `self.annotation`.
-
-        Raises:
-            ValueError: If `value` violates allowed choices, arity, or type conversion.
-        """
-        if value is None:
-            return None
-
-        ann = self.annotation
-        origin = get_origin(ann)
-        meta = self.arg_meta
-
-        explicit_choices: list[Any] | None = (
-            list(meta.choices) if meta is not None and meta.choices is not None else None
-        )
-
-        fixed = self.fixed_tuple_types
-        if fixed is not None:
-            raw_seq = [p.strip() for p in value.split(",") if p.strip()] if isinstance(value, str) else list(value)
-            if len(raw_seq) != len(fixed):
-                raise ValueError(f"Expected {len(fixed)} values for '{self.name}', got {len(raw_seq)}")
-            coerced_tuple = tuple(
-                _coerce_scalar(raw_item, elem_ann, self.name) for raw_item, elem_ann in zip(raw_seq, fixed, strict=True)
-            )
-            if explicit_choices is not None:
-                for item in coerced_tuple:
-                    if item not in explicit_choices:
-                        raise ValueError(f"Invalid choice {item!r} for '{self.name}' (choose from {explicit_choices})")
-            return coerced_tuple
-
-        if self.is_variadic_collection:
-            raw_items = [p.strip() for p in value.split(",") if p.strip()] if isinstance(value, str) else list(value)
-            item_args = get_args(ann)
-            if item_args:
-                item_ann = item_args[0]
-                coerced_items = [_coerce_scalar(item, item_ann, self.name) for item in raw_items]
-            else:
-                coerced_items = raw_items
-
-            if explicit_choices is not None:
-                for item in coerced_items:
-                    if item not in explicit_choices:
-                        raise ValueError(f"Invalid choice {item!r} for '{self.name}' (choose from {explicit_choices})")
-
-            if origin is tuple or ann is tuple:
-                return tuple(coerced_items)
-            if origin in (set, AbstractSet) or ann is set:
-                return set(coerced_items)
-            return list(coerced_items)
-
-        coerced = _coerce_scalar(value, ann, self.name)
-        if explicit_choices is not None and coerced not in explicit_choices:
-            if isinstance(coerced, enum.Enum) and coerced.value in explicit_choices:
-                return coerced
-            raise ValueError(f"Invalid choice {coerced!r} for '{self.name}' (choose from {explicit_choices})")
-        return coerced
+    param_name: str
+    dc_cls: type[Any]
+    direct_leaves: list[_PendingLeaf] = field(default_factory=list)
+    children: list[_PendingDcNode] = field(default_factory=list)
+    optional_none: bool = False
+    is_positional_only: bool = False
+    default_instance: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -637,9 +137,19 @@ class DocstringParser:
         r"""Check whether a base class in MRO should be ignored during docstring resolution."""
         if base in (object, ABC):
             return True
-        return base.__name__ in ("BaseCommand", "Command", "CommandGroup", "DataclassCommand") and (
-            base.__module__.startswith("clio")
-        )
+        return base.__name__ in (
+            "BaseCommand",
+            "Command",
+            "CommandGroup",
+            "DataclassCommand",
+            "FunctionCommand",
+            "BoundMethodCommand",
+        ) and base.__module__.startswith("clio")
+
+    @staticmethod
+    def _is_clio_command_cls(target: type[Any]) -> bool:
+        r"""Return `True` when `target` inherits from `clio`'s `BaseCommand` hierarchy."""
+        return any(b.__name__ in ("BaseCommand", "Command") and b.__module__.startswith("clio") for b in target.__mro__)
 
     @staticmethod
     def _cache_key(target: Any) -> Any:
@@ -660,10 +170,6 @@ class DocstringParser:
         owner: type[Any] | None = None,
     ) -> dict[str, Any]:
         r"""Resolve annotations on `target` using Python 3.14 `annotationlib` with `Format.FORWARDREF`.
-
-        Evaluates PEP 649 `__annotate__` functions directly (and stringified annotations via `eval_str=True`),
-        evaluating any `ForwardRef`s with `Format.FORWARDREF` so unresolvable names stay safe `ForwardRef` proxies
-        without raising `NameError`.
 
         Args:
             target (Any): Function, method, or class to inspect.
@@ -692,7 +198,9 @@ class DocstringParser:
 
         resolved: dict[str, Any] = {}
         for key, val in raw_hints.items():
-            resolved[key] = _eval_forward_ref(val, owner=eval_owner) if isinstance(val, ForwardRef) else val
+            resolved[key] = (
+                ParameterSpec.eval_forward_ref(val, owner=eval_owner) if isinstance(val, ForwardRef) else val
+            )
         return resolved
 
     @classmethod
@@ -729,7 +237,7 @@ class DocstringParser:
             ann = param.annotation
             if ann is Parameter.empty:
                 continue
-            hints[name] = _eval_forward_ref(ann, owner=eval_owner) if isinstance(ann, ForwardRef) else ann
+            hints[name] = ParameterSpec.eval_forward_ref(ann, owner=eval_owner) if isinstance(ann, ForwardRef) else ann
 
         result = (sig, hints)
         cls._SIG_CACHE[cache_key] = result
@@ -777,11 +285,8 @@ class DocstringParser:
     def parse_description(cls, target: Any) -> tuple[str, str]:
         r"""Extract and cache cleaned description and short summary help text from a class or callable.
 
-        Strips parameter and metadata sections (such as `Args:` or `Parameters`) so only
-        the prose description remains, without evaluating PEP 649 `__annotate__` closures.
-
         Args:
-            target (type[Any] | Callable[..., Any]): Class or callable to extract documentation from.
+            target (Any): Class, module, or callable to extract documentation from.
 
         Returns:
             tuple[str, str]: A `(description, help_text)` tuple.
@@ -843,141 +348,640 @@ class DocstringParser:
         return dict(params)
 
     @classmethod
-    def _unwrap_annotation(
-        cls,
-        raw_ann: Any,
-        *,
-        owner: Any = None,
-    ) -> tuple[Any, bool, Arg | None]:
-        r"""Unwrap `Annotated[T, ...]`, PEP 695 `TypeAliasType`, `ForwardRef`, and `T | None` into `(inner_type, has_none, arg_meta)`."""
-        arg_meta: Arg | None = None
-        has_none = False
-        current = raw_ann
-
-        while True:
-            if isinstance(current, ForwardRef):
-                evaluated = _eval_forward_ref(current, owner=owner)
-                if evaluated is not current and not isinstance(evaluated, ForwardRef):
-                    current = evaluated
-                    continue
-                break
-
-            if isinstance(current, TypeAliasType):
-                current = current.__value__
-                continue
-
-            origin = get_origin(current)
-            if isinstance(origin, TypeAliasType):
-                type_params = origin.__type_params__
-                type_args = get_args(current)
-                param_map = dict(zip(type_params, type_args, strict=False))
-                current = _substitute_type_params(origin.__value__, param_map)
-                continue
-
-            if origin is Annotated:
-                ann_args = get_args(current)
-                current = ann_args[0]
-                layer_meta: Arg | None = None
-                for meta_item in ann_args[1:]:
-                    if isinstance(meta_item, Arg):
-                        layer_meta = meta_item if layer_meta is None else layer_meta.merge(meta_item)
-                    elif isinstance(meta_item, str) and meta_item.strip():
-                        str_arg = Arg(help=meta_item.strip())
-                        layer_meta = str_arg if layer_meta is None else layer_meta.merge(str_arg)
-                if layer_meta is not None:
-                    # Outer Annotated layers take precedence over inner TypeAliasType Annotated layers
-                    arg_meta = layer_meta if arg_meta is None else layer_meta.merge(arg_meta)
-                continue
-
-            if origin in (types.UnionType, Union):
-                union_args = [
-                    _eval_forward_ref(a, owner=owner) if isinstance(a, ForwardRef) else a for a in get_args(current)
-                ]
-                non_none = [a for a in union_args if a is not type(None)]
-                if len(non_none) < len(union_args):
-                    has_none = True
-                if len(non_none) == 1:
-                    current = non_none[0]
-                    continue
-                if union_args:
-                    acc = non_none[0] if non_none else type(None)
-                    for nxt in non_none[1:]:
-                        acc = acc | nxt
-                    current = acc
-                break
-
-            break
-
-        # Evaluate ForwardRef element args inside generic containers when resolvable
-        container_origin = get_origin(current)
-        if container_origin in (list, tuple, set, Sequence, Iterable, AbstractSet):
-            c_args = get_args(current)
-            if c_args and any(isinstance(a, ForwardRef) for a in c_args):
-                eval_args = tuple(_eval_forward_ref(a, owner=owner) if isinstance(a, ForwardRef) else a for a in c_args)
-                try:
-                    current = container_origin[eval_args[0] if len(eval_args) == 1 else eval_args]
-                except TypeError:
-                    pass
-
-        return current, has_none, arg_meta
-
-    @classmethod
-    def _get_dataclass_specs(cls, dc_cls: type[Any]) -> list[ParameterSpec]:
-        r"""Introspect fields of a `@dataclass` type into `ParameterSpec` items via `annotationlib`."""
+    def _collect_dataclass_hints(cls, dc_cls: type[Any]) -> dict[str, Any]:
+        r"""Collect resolved field annotations across a `@dataclass` MRO."""
         type_hints = cls.resolve_annotations(dc_cls, owner=dc_cls)
         for base in dc_cls.__mro__[1:]:
             if dataclasses.is_dataclass(base):
                 base_hints = cls.resolve_annotations(base, owner=dc_cls)
                 for k, v in base_hints.items():
                     type_hints.setdefault(k, v)
+        return type_hints
 
+    @classmethod
+    def is_flattenable_dataclass(
+        cls,
+        dc_cls: Any,
+        *,
+        _seen: frozenset[type[Any]] = frozenset(),
+    ) -> bool:
+        r"""Return `True` when a `@dataclass` parameter should auto-flatten into CLI flags.
+
+        A `@dataclass` is flattenable iff it has at least one CLI-coercible `init=True` field
+        and every required `init=True` field is itself CLI-coercible (scalar, collection,
+        `Arg(parser=...)`, or nested flattenable `@dataclass`).
+        """
+        if not isinstance(dc_cls, type) or not dataclasses.is_dataclass(dc_cls) or dc_cls in _seen:
+            return False
+        if cls._is_clio_command_cls(dc_cls):
+            return False
+
+        init_fields = [f for f in dataclasses.fields(dc_cls) if f.init]
+        if not init_fields:
+            return False
+
+        type_hints = cls._collect_dataclass_hints(dc_cls)
+        next_seen = _seen | {dc_cls}
+        any_coercible = False
+
+        for f in init_fields:
+            raw_ann = type_hints.get(f.name, f.type)
+            ann, _, f_meta = ParameterSpec.unwrap_annotation(raw_ann, owner=dc_cls)
+            coercible = (
+                (f_meta is not None and f_meta.parser is not None)
+                or ParameterSpec.is_cli_coercible_annotation(raw_ann, owner=dc_cls)
+                or cls.is_flattenable_dataclass(ann, _seen=next_seen)
+            )
+            is_req = f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
+            if is_req and not coercible:
+                return False
+            if coercible:
+                any_coercible = True
+
+        return any_coercible
+
+    @staticmethod
+    def _normalize_flag_key(name: str) -> str:
+        r"""Normalize a Python/CLI parameter identifier for collision detection."""
+        return name.replace("-", "_").lower()
+
+    @classmethod
+    def _unpack_dataclass(
+        cls,
+        dc_cls: type[Any],
+        *,
+        param_name: str = "",
+        path_segments: tuple[str, ...] = (),
+        explicit_segments: tuple[str, ...] = (),
+        inherited_group: str | None = None,
+        default_instance: Any = None,
+        optional_none: bool = False,
+        optional_ancestors: bool = False,
+        is_root_dc: bool = False,
+        is_positional_only: bool = False,
+        only_coercible: bool = False,
+        source: str = "call",
+        _seen: frozenset[type[Any]] = frozenset(),
+    ) -> tuple[_PendingDcNode, list[_PendingLeaf]]:
+        r"""Recursively unpack a `@dataclass` into a pending binding tree and leaf parameter candidates."""
+        type_hints = cls._collect_dataclass_hints(dc_cls)
         param_docs = cls.parse_parameters(dc_cls)
-        specs: list[ParameterSpec] = []
+        has_inst = default_instance is not None and isinstance(default_instance, dc_cls)
+        node = _PendingDcNode(
+            param_name=param_name,
+            dc_cls=dc_cls,
+            optional_none=optional_none,
+            is_positional_only=is_positional_only,
+            default_instance=default_instance if has_inst else None,
+        )
+        all_leaves: list[_PendingLeaf] = []
+        next_seen = _seen | {dc_cls}
 
         for f in dataclasses.fields(dc_cls):
             if not f.init:
                 continue
 
             raw_ann = type_hints.get(f.name, f.type)
-            annotation, has_none, arg_meta = cls._unwrap_annotation(raw_ann, owner=dc_cls)
+            annotation, f_has_none, f_meta = ParameterSpec.unwrap_annotation(raw_ann, owner=dc_cls)
+            eff_group = f_meta.group if (f_meta is not None and f_meta.group) else inherited_group
 
-            if f.default is not dataclasses.MISSING:
-                default: Any = f.default
-                has_default = True
+            if has_inst and hasattr(default_instance, f.name):
+                f_default: Any = getattr(default_instance, f.name)
+                f_has_default = True
+            elif f.default is not dataclasses.MISSING:
+                f_default = f.default
+                f_has_default = True
             elif f.default_factory is not dataclasses.MISSING:
-                default = f.default_factory()
-                has_default = True
+                f_default = f.default_factory()
+                f_has_default = True
             else:
-                default = inspect.Parameter.empty
-                has_default = False
+                f_default = inspect.Parameter.empty
+                f_has_default = False
+
+            if (f_meta is None or f_meta.parser is None) and cls.is_flattenable_dataclass(annotation, _seen=next_seen):
+                child_default_inst = f_default if isinstance(f_default, annotation) else None
+                child_optional_none = f_has_none and f_has_default and f_default is None
+                child_explicit_seg = Arg.resolve_prefix(f_meta.prefix, f.name) if f_meta is not None else None
+                child_path_seg = child_explicit_seg or f.name.replace("-", "_")
+                child_explicit = (*explicit_segments, child_explicit_seg) if child_explicit_seg else explicit_segments
+                child_node, child_leaves = cls._unpack_dataclass(
+                    annotation,
+                    param_name=f.name,
+                    path_segments=(*path_segments, child_path_seg),
+                    explicit_segments=child_explicit,
+                    inherited_group=eff_group,
+                    default_instance=child_default_inst,
+                    optional_none=child_optional_none,
+                    optional_ancestors=optional_ancestors or child_optional_none,
+                    is_root_dc=False,
+                    only_coercible=True,
+                    source=source,
+                    _seen=next_seen,
+                )
+                node.children.append(child_node)
+                all_leaves.extend(child_leaves)
+                continue
+
+            if only_coercible:
+                coercible = (f_meta is not None and f_meta.parser is not None) or (
+                    ParameterSpec.is_cli_coercible_annotation(raw_ann, owner=dc_cls)
+                )
+                if not coercible:
+                    continue
+
+            originally_required = not f_has_default
+            if optional_ancestors:
+                spec_default: Any = f_default if f_has_default else None
+                spec_is_optional = True
+                eff_pos: bool | None = False
+            elif not is_root_dc:
+                spec_default = f_default
+                spec_is_optional = f_has_none or f_has_default
+                eff_pos = True if (f_meta is not None and f_meta.positional is True) else False
+            else:
+                spec_default = f_default
+                spec_is_optional = f_has_none or f_has_default
+                eff_pos = f_meta.positional if f_meta is not None else None
+
+            if f_meta is not None:
+                eff_meta: Arg | None = dataclasses.replace(f_meta, group=eff_group, positional=eff_pos)
+            elif eff_group is not None or eff_pos is not None:
+                eff_meta = Arg(group=eff_group, positional=eff_pos)
+            else:
+                eff_meta = None
 
             kind = inspect.Parameter.KEYWORD_ONLY if f.kw_only else inspect.Parameter.POSITIONAL_OR_KEYWORD
             field_help = str(f.metadata["help"]) if "help" in f.metadata else ""
-            meta_help = arg_meta.help if arg_meta is not None else ""
+            meta_help = f_meta.help if f_meta is not None else ""
             doc = field_help or meta_help or param_docs.get(f.name, "")
 
-            specs.append(
-                ParameterSpec(
+            leaf = _PendingLeaf(
+                base_spec=ParameterSpec(
                     name=f.name,
                     annotation=annotation,
-                    default=default,
+                    default=spec_default,
                     docstring=doc,
-                    is_optional=has_none or has_default,
+                    is_optional=spec_is_optional,
                     kind=kind,
-                    arg_meta=arg_meta,
+                    arg_meta=eff_meta,
+                ),
+                field_name=f.name,
+                is_unpacked=not is_root_dc,
+                path_segments=path_segments,
+                explicit_segments=explicit_segments,
+                originally_required=originally_required,
+                source=source,
+            )
+            node.direct_leaves.append(leaf)
+            all_leaves.append(leaf)
+
+        return node, all_leaves
+
+    @classmethod
+    def _extract_callable_entries(
+        cls,
+        callable_obj: Callable[..., Any],
+        *,
+        owner: Any = None,
+        doc_source: Any = None,
+        source: str = "call",
+    ) -> tuple[list[_PendingLeaf], list[_PendingDcNode], list[str], list[str], bool, bool]:
+        r"""Introspect a single callable into pending leaf candidates and parameter `@dataclass` trees."""
+        unwrapped = inspect.unwrap(callable_obj)
+        is_async = inspect.iscoroutinefunction(callable_obj) or inspect.iscoroutinefunction(unwrapped)
+        eval_owner: Any = owner
+        if eval_owner is None:
+            if inspect.ismethod(callable_obj):
+                eval_owner = (
+                    callable_obj.__self__ if isinstance(callable_obj.__self__, type) else type(callable_obj.__self__)
+                )
+            else:
+                eval_owner = unwrapped
+
+        sig, type_hints = cls.inspect_callable(callable_obj, owner=eval_owner)
+        param_docs = cls.parse_parameters(callable_obj if doc_source is None else doc_source)
+        entries: list[_PendingLeaf] = []
+        dc_nodes: list[_PendingDcNode] = []
+        pos_params: list[str] = []
+        kw_params: list[str] = []
+        has_var_kw = False
+
+        for idx, param in enumerate(sig.parameters.values()):
+            if idx == 0 and param.name in ("self", "cls"):
+                continue
+            if param.kind == inspect.Parameter.VAR_POSITIONAL:
+                continue
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                has_var_kw = True
+                continue
+
+            raw_ann = type_hints.get(param.name, param.annotation)
+            annotation, has_none, arg_meta = ParameterSpec.unwrap_annotation(raw_ann, owner=eval_owner)
+
+            if (arg_meta is None or arg_meta.parser is None) and cls.is_flattenable_dataclass(annotation):
+                default_inst = param.default if isinstance(param.default, annotation) else None
+                optional_none = has_none and param.default is None
+                explicit_seg = Arg.resolve_prefix(arg_meta.prefix, param.name) if arg_meta is not None else None
+                path_seg = explicit_seg or param.name.replace("-", "_")
+                explicit_segs = (explicit_seg,) if explicit_seg else ()
+                inherited_group = arg_meta.group if (arg_meta is not None and arg_meta.group) else None
+                is_pos_only = param.kind == inspect.Parameter.POSITIONAL_ONLY
+                dc_node, dc_leaves = cls._unpack_dataclass(
+                    annotation,
+                    param_name=param.name,
+                    path_segments=(path_seg,),
+                    explicit_segments=explicit_segs,
+                    inherited_group=inherited_group,
+                    default_instance=default_inst,
+                    optional_none=optional_none,
+                    optional_ancestors=optional_none,
+                    is_root_dc=False,
+                    is_positional_only=is_pos_only,
+                    only_coercible=True,
+                    source=source,
+                )
+                dc_nodes.append(dc_node)
+                entries.extend(dc_leaves)
+                if is_pos_only:
+                    pos_params.append(param.name)
+                continue
+
+            has_default = param.default is not inspect.Parameter.empty
+            is_optional = has_none or has_default
+            doc = (arg_meta.help if arg_meta is not None and arg_meta.help else "") or param_docs.get(param.name, "")
+
+            entries.append(
+                _PendingLeaf(
+                    base_spec=ParameterSpec(
+                        name=param.name,
+                        annotation=annotation,
+                        default=param.default,
+                        docstring=doc,
+                        is_optional=is_optional,
+                        kind=param.kind,
+                        arg_meta=arg_meta,
+                    ),
+                    field_name=param.name,
+                    is_unpacked=False,
+                    path_segments=(),
+                    explicit_segments=(),
+                    originally_required=not has_default,
+                    source=source,
                 )
             )
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                pos_params.append(param.name)
+            elif param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+                kw_params.append(param.name)
 
-        return specs
+        return entries, dc_nodes, pos_params, kw_params, has_var_kw, is_async
+
+    @staticmethod
+    def _order_fused_specs(
+        kept_init: Sequence[_PendingLeaf],
+        kept_call: Sequence[_PendingLeaf],
+    ) -> tuple[ParameterSpec, ...]:
+        r"""Order fused specs as call positionals, init positionals, init options, then call options."""
+        return tuple(
+            lf.final_spec
+            for lf in (
+                *(x for x in kept_call if x.final_spec is not None and x.final_spec.is_positional),
+                *(x for x in kept_init if x.final_spec is not None and x.final_spec.is_positional),
+                *(x for x in kept_init if x.final_spec is not None and not x.final_spec.is_positional),
+                *(x for x in kept_call if x.final_spec is not None and not x.final_spec.is_positional),
+            )
+            if lf.final_spec is not None
+        )
+
+    @classmethod
+    def _disambiguate_leaves(cls, entries: Sequence[_PendingLeaf]) -> None:
+        r"""Resolve minimal per-field auto-prefixing, `Arg(env=...)` prefixing, and short-flag collisions."""
+        for leaf in entries:
+            if not leaf.is_unpacked or not leaf.explicit_segments:
+                leaf.final_name = leaf.field_name
+            else:
+                leaf.final_name = "_".join((*leaf.explicit_segments, leaf.field_name))
+
+        counts: dict[str, int] = {}
+        for leaf in entries:
+            k = cls._normalize_flag_key(leaf.final_name)
+            counts[k] = counts.get(k, 0) + 1
+        for leaf in entries:
+            if leaf.is_unpacked and counts[cls._normalize_flag_key(leaf.final_name)] > 1 and leaf.path_segments:
+                leaf.final_name = "_".join((*leaf.path_segments, leaf.field_name))
+
+        recount: dict[str, int] = {}
+        for leaf in entries:
+            k = cls._normalize_flag_key(leaf.final_name)
+            recount[k] = recount.get(k, 0) + 1
+        used: set[str] = {cls._normalize_flag_key(lf.final_name) for lf in entries if not lf.is_unpacked}
+        for leaf in entries:
+            if not leaf.is_unpacked:
+                continue
+            key = cls._normalize_flag_key(leaf.final_name)
+            if recount[key] > 1:
+                candidate, suffix = leaf.final_name, 2
+                while cls._normalize_flag_key(candidate) in used:
+                    candidate, suffix = f"{leaf.final_name}_{suffix}", suffix + 1
+                leaf.final_name = candidate
+                used.add(cls._normalize_flag_key(candidate))
+            else:
+                used.add(key)
+
+        flag_claims: dict[str, int] = {}
+        for leaf in entries:
+            probe = dataclasses.replace(leaf.base_spec, name=leaf.final_name)
+            if not probe.is_positional:
+                for flag in (probe.flag_name, probe.negated_flag):
+                    if flag is not None:
+                        flag_claims[flag] = flag_claims.get(flag, 0) + 1
+            if probe.arg_meta is not None:
+                for sf in probe.arg_meta.short_flags:
+                    flag_claims[sf] = flag_claims.get(sf, 0) + 1
+
+        for leaf in entries:
+            orig_meta = leaf.base_spec.arg_meta
+            was_prefixed = leaf.is_unpacked and (leaf.final_name != leaf.field_name)
+            updated_meta: Arg | None = None
+            if orig_meta is not None:
+                new_short: str | Sequence[str] = (
+                    tuple(sf for sf in orig_meta.short_flags if flag_claims.get(sf, 0) == 1)
+                    if leaf.is_unpacked
+                    else orig_meta.short
+                )
+                new_env = orig_meta.env
+                if was_prefixed and orig_meta.env:
+                    prefix_len = len(leaf.final_name) - len(leaf.field_name) - 1
+                    prefix_raw = leaf.final_name[:prefix_len] if prefix_len > 0 else "_".join(leaf.path_segments)
+                    prefix_upper = prefix_raw.replace("-", "_").upper()
+                    if prefix_upper and not orig_meta.env.upper().startswith(f"{prefix_upper}_"):
+                        new_env = f"{prefix_upper}_{orig_meta.env}"
+                updated_meta = dataclasses.replace(orig_meta, short=new_short, env=new_env)
+            leaf.final_spec = dataclasses.replace(leaf.base_spec, name=leaf.final_name, arg_meta=updated_meta)
+
+    @classmethod
+    def _freeze_dc_node(cls, node: _PendingDcNode) -> DataclassTree:
+        r"""Convert a disambiguated `_PendingDcNode` into an immutable `DataclassTree`."""
+        field_map = tuple((lf.field_name, lf.final_name) for lf in node.direct_leaves)
+        required_fields = tuple(
+            (lf.field_name, lf.final_spec.flag_name if lf.final_spec is not None else lf.final_name)
+            for lf in node.direct_leaves
+            if lf.originally_required
+        )
+        nested = tuple(cls._freeze_dc_node(ch) for ch in node.children)
+        return DataclassTree(
+            param_name=node.param_name,
+            dc_cls=node.dc_cls,
+            field_map=field_map,
+            nested=nested,
+            required_fields=required_fields,
+            optional_none=node.optional_none,
+            is_positional_only=node.is_positional_only,
+            default_instance=node.default_instance,
+        )
+
+    @classmethod
+    def _fuse_pending_entries(
+        cls,
+        init_leaves: Sequence[_PendingLeaf],
+        call_leaves: Sequence[_PendingLeaf],
+        *,
+        init_direct_leaves: Sequence[_PendingLeaf] | None = None,
+        call_pos_params: Sequence[str],
+        call_kw_params: Sequence[str],
+    ) -> tuple[
+        list[_PendingLeaf],
+        list[_PendingLeaf],
+        tuple[str, ...],
+        tuple[str, ...],
+        frozenset[str],
+        frozenset[str],
+        dict[str, _PendingLeaf],
+    ]:
+        r"""Fuse constructor/self direct leaves with call direct leaves before command-wide disambiguation."""
+        direct_init = list(init_leaves if init_direct_leaves is None else init_direct_leaves)
+        init_direct_by_name = {lf.field_name: lf for lf in direct_init if not lf.is_unpacked}
+
+        required_call_overrides: dict[str, _PendingLeaf] = {}
+        skip_init_fields: set[str] = set()
+        overlapped_init_only: set[str] = set()
+        kept_call: list[_PendingLeaf] = []
+
+        for lf in call_leaves:
+            if not lf.is_unpacked and lf.field_name in init_direct_by_name:
+                init_lf = init_direct_by_name[lf.field_name]
+                if lf.originally_required:
+                    required_call_overrides[lf.field_name] = lf
+                    if not init_lf.originally_required:
+                        skip_init_fields.add(lf.field_name)
+                    kept_call.append(lf)
+                else:
+                    overlapped_init_only.add(lf.field_name)
+            else:
+                kept_call.append(lf)
+
+        kept_init = [lf for lf in init_leaves if lf.is_unpacked or lf.field_name not in required_call_overrides]
+        filtered_pos = tuple(p for p in call_pos_params if p not in overlapped_init_only)
+        filtered_kw = tuple(k for k in call_kw_params if k not in overlapped_init_only)
+
+        return (
+            kept_init,
+            kept_call,
+            filtered_pos,
+            filtered_kw,
+            frozenset(overlapped_init_only),
+            frozenset(skip_init_fields),
+            required_call_overrides,
+        )
+
+    @classmethod
+    def compile_dataclass(
+        cls,
+        dc_cls: type[Any],
+        *,
+        default_instance: Any = None,
+        only_coercible: bool = False,
+        is_root_dc: bool = True,
+    ) -> tuple[tuple[ParameterSpec, ...], DataclassTree]:
+        r"""Compile a standalone `@dataclass` into disambiguated `ParameterSpec`s and a `DataclassTree`."""
+        node, leaves = cls._unpack_dataclass(
+            dc_cls,
+            default_instance=default_instance,
+            only_coercible=only_coercible,
+            is_root_dc=is_root_dc,
+            source="init",
+        )
+        cls._disambiguate_leaves(leaves)
+        specs = tuple(lf.final_spec for lf in leaves if lf.final_spec is not None)
+        return specs, cls._freeze_dc_node(node)
+
+    @classmethod
+    def compile_callable(
+        cls,
+        callable_obj: Callable[..., Any],
+        *,
+        owner: Any = None,
+        doc_source: Any = None,
+        self_dc_cls: type[Any] | None = None,
+    ) -> CompiledSpecs:
+        r"""Compile a callable (optionally fused with `self_dc_cls`) into disambiguated specs and `@dataclass` trees."""
+        call_leaves, call_dc_nodes, pos_params, kw_params, has_var_kw, is_async = cls._extract_callable_entries(
+            callable_obj,
+            owner=owner,
+            doc_source=doc_source,
+            source="call",
+        )
+
+        if self_dc_cls is None:
+            cls._disambiguate_leaves(call_leaves)
+            final_specs = tuple(lf.final_spec for lf in call_leaves if lf.final_spec is not None)
+            return CompiledSpecs(
+                specs=final_specs,
+                pos_params=tuple(pos_params),
+                kw_params=tuple(kw_params),
+                dc_trees=tuple(cls._freeze_dc_node(n) for n in call_dc_nodes),
+                has_var_kw=has_var_kw,
+                is_async=is_async,
+            )
+
+        self_node, self_leaves = cls._unpack_dataclass(
+            self_dc_cls,
+            is_root_dc=True,
+            only_coercible=False,
+            source="init",
+        )
+        (
+            kept_init,
+            kept_call,
+            filtered_pos,
+            filtered_kw,
+            overlapped_init_only,
+            skip_init_fields,
+            req_overrides,
+        ) = cls._fuse_pending_entries(
+            self_leaves,
+            call_leaves,
+            init_direct_leaves=self_node.direct_leaves,
+            call_pos_params=pos_params,
+            call_kw_params=kw_params,
+        )
+
+        combined = [*kept_init, *kept_call]
+        cls._disambiguate_leaves(combined)
+
+        for init_lf in self_node.direct_leaves:
+            if init_lf.field_name in req_overrides:
+                call_lf = req_overrides[init_lf.field_name]
+                init_lf.final_name = call_lf.final_name
+                init_lf.final_spec = call_lf.final_spec
+
+        init_only_names = set(overlapped_init_only) | {lf.final_name for lf in kept_init}
+        return CompiledSpecs(
+            specs=cls._order_fused_specs(kept_init, kept_call),
+            pos_params=filtered_pos,
+            kw_params=filtered_kw,
+            dc_trees=tuple(cls._freeze_dc_node(n) for n in call_dc_nodes),
+            self_dc_tree=cls._freeze_dc_node(self_node),
+            init_only_names=frozenset(init_only_names),
+            skip_init_fields=skip_init_fields,
+            has_var_kw=has_var_kw,
+            is_async=is_async,
+        )
+
+    @classmethod
+    def compile_bound_method(
+        cls,
+        owner_cls: type[Any],
+        raw_method: Callable[..., Any],
+    ) -> tuple[CompiledSpecs, CompiledSpecs | None]:
+        r"""Compile fused constructor (`@dataclass` or `__init__`) and unbound method specifications in one pass."""
+        if dataclasses.is_dataclass(owner_cls):
+            return (
+                cls.compile_callable(
+                    raw_method,
+                    owner=owner_cls,
+                    doc_source=raw_method,
+                    self_dc_cls=owner_cls,
+                ),
+                None,
+            )
+
+        has_init = any("__init__" in b.__dict__ and not cls._is_ignored_base(b) for b in owner_cls.__mro__)
+        if not has_init:
+            return (
+                cls.compile_callable(raw_method, owner=owner_cls, doc_source=raw_method),
+                None,
+            )
+
+        init_leaves, init_dc_nodes, init_pos, init_kw, init_var_kw, _ = cls._extract_callable_entries(
+            owner_cls.__init__,
+            owner=owner_cls,
+            doc_source=owner_cls,
+            source="init",
+        )
+        call_leaves, call_dc_nodes, call_pos, call_kw, call_var_kw, call_async = cls._extract_callable_entries(
+            raw_method,
+            owner=owner_cls,
+            doc_source=raw_method,
+            source="call",
+        )
+        (
+            kept_init,
+            kept_call,
+            filtered_call_pos,
+            filtered_call_kw,
+            overlapped_init_only,
+            skip_init_fields,
+            _,
+        ) = cls._fuse_pending_entries(
+            init_leaves,
+            call_leaves,
+            call_pos_params=call_pos,
+            call_kw_params=call_kw,
+        )
+
+        combined = [*kept_init, *kept_call]
+        cls._disambiguate_leaves(combined)
+
+        init_only_names = set(overlapped_init_only) | {lf.final_name for lf in kept_init}
+        init_specs = tuple(lf.final_spec for lf in kept_init if lf.final_spec is not None)
+        init_compiled = CompiledSpecs(
+            specs=init_specs,
+            pos_params=tuple(p for p in init_pos if p not in skip_init_fields),
+            kw_params=tuple(k for k in init_kw if k not in skip_init_fields),
+            dc_trees=tuple(cls._freeze_dc_node(n) for n in init_dc_nodes),
+            skip_init_fields=skip_init_fields,
+            has_var_kw=init_var_kw,
+            is_async=False,
+        )
+        method_compiled = CompiledSpecs(
+            specs=cls._order_fused_specs(kept_init, kept_call),
+            pos_params=filtered_call_pos,
+            kw_params=filtered_call_kw,
+            dc_trees=tuple(cls._freeze_dc_node(n) for n in call_dc_nodes),
+            init_only_names=frozenset(init_only_names),
+            skip_init_fields=skip_init_fields,
+            has_var_kw=call_var_kw,
+            is_async=call_async,
+        )
+        return method_compiled, init_compiled
+
+    @classmethod
+    def get_callable_specs(
+        cls,
+        callable_obj: Callable[..., Any],
+        *,
+        owner: Any = None,
+        doc_source: Any = None,
+    ) -> list[ParameterSpec]:
+        r"""Introspect a single callable's signature into ordered, disambiguated `ParameterSpec` items."""
+        return list(cls.compile_callable(callable_obj, owner=owner, doc_source=doc_source).specs)
 
     @classmethod
     def _resolve_callable(cls, target: type[Any] | Callable[..., Any]) -> Callable[..., Any]:
         r"""Resolve the underlying callable to inspect for signature parameters."""
         if isinstance(target, type):
-            is_cmd_subclass = any(
-                b.__name__ in ("BaseCommand", "Command") and b.__module__.startswith("clio") for b in target.__mro__
-            )
-            if is_cmd_subclass:
+            if cls._is_clio_command_cls(target):
                 return target.__call__
             has_custom_init = any("__init__" in b.__dict__ and not cls._is_ignored_base(b) for b in target.__mro__)
             has_custom_call = any("__call__" in b.__dict__ and not cls._is_ignored_base(b) for b in target.__mro__)
@@ -987,11 +991,15 @@ class DocstringParser:
         return target
 
     @classmethod
+    def has_custom_call(cls, target: type[Any]) -> bool:
+        r"""Return `True` when `target` defines a non-abstract `__call__` outside ignored base classes."""
+        if not any("__call__" in b.__dict__ and not cls._is_ignored_base(b) for b in target.__mro__):
+            return False
+        return not getattr(target.__call__, "__isabstractmethod__", False)
+
+    @classmethod
     def get_parameter_specs(cls, target: type[Any] | Callable[..., Any]) -> list[ParameterSpec]:
         r"""Introspect and cache signature, `annotationlib` annotations, defaults, and docstrings into `ParameterSpec` items.
-
-        Supports classes, `@dataclass` types (including expanding nested dataclass parameters),
-        `Command` subclasses, PEP 695 `type` aliases, `Annotated[T, Arg(...)]` metadata, and standalone callables.
 
         Args:
             target (type[Any] | Callable[..., Any]): Class or callable to introspect.
@@ -1004,14 +1012,20 @@ class DocstringParser:
             return list(cached)
 
         if isinstance(target, type) and dataclasses.is_dataclass(target):
-            is_cmd_subclass = any(
-                b.__name__ in ("BaseCommand", "Command") and b.__module__.startswith("clio") for b in target.__mro__
-            )
-            if not is_cmd_subclass:
-                specs = cls._get_dataclass_specs(target)
-                if key is not None:
-                    cls._SPEC_CACHE[key] = tuple(specs)
-                return specs
+            if cls.has_custom_call(target):
+                specs = list(
+                    cls.compile_callable(
+                        target.__call__,
+                        owner=target,
+                        doc_source=target,
+                        self_dc_cls=target,
+                    ).specs
+                )
+            else:
+                specs = list(cls.compile_dataclass(target)[0])
+            if key is not None:
+                cls._SPEC_CACHE[key] = tuple(specs)
+            return specs
 
         callable_obj = cls._resolve_callable(target)
         eval_owner: Any = (
@@ -1023,54 +1037,18 @@ class DocstringParser:
                 else (type(callable_obj.__self__) if inspect.ismethod(callable_obj) else inspect.unwrap(callable_obj))
             )
         )
-        sig, type_hints = cls.inspect_callable(callable_obj, owner=eval_owner)
-        param_docs = cls.parse_parameters(target)
-        specs = []
+        specs = cls.get_callable_specs(callable_obj, owner=eval_owner, doc_source=target)
 
-        for idx, param in enumerate(sig.parameters.values()):
-            if idx == 0 and param.name in ("self", "cls"):
-                continue
-            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-                continue
-
-            raw_ann = type_hints.get(param.name, param.annotation)
-            annotation, has_none, arg_meta = cls._unwrap_annotation(raw_ann, owner=eval_owner)
-
-            # Expand nested @dataclass parameters inline into their constituent CLI flags
-            if isinstance(annotation, type) and dataclasses.is_dataclass(annotation):
-                specs.extend(cls._get_dataclass_specs(annotation))
-                continue
-
-            has_default = param.default is not inspect.Parameter.empty
-            is_optional = has_none or has_default
-            doc = (arg_meta.help if arg_meta is not None and arg_meta.help else "") or param_docs.get(param.name, "")
-
-            specs.append(
-                ParameterSpec(
-                    name=param.name,
-                    annotation=annotation,
-                    default=param.default,
-                    docstring=doc,
-                    is_optional=is_optional,
-                    kind=param.kind,
-                    arg_meta=arg_meta,
-                )
-            )
-
-        # If target is a @dataclass Command whose __call__(self) takes no extra args, expose its dataclass fields
-        if not specs and isinstance(target, type) and dataclasses.is_dataclass(target):
-            specs = cls._get_dataclass_specs(target)
-        elif (
+        if (
             not specs
             and inspect.ismethod(target)
             and isinstance(target.__self__, object)
             and dataclasses.is_dataclass(type(target.__self__))
         ):
-            specs = cls._get_dataclass_specs(type(target.__self__))
+            specs = list(cls.compile_dataclass(type(target.__self__))[0])
 
-        spec_tuple = tuple(specs)
         if key is not None:
-            cls._SPEC_CACHE[key] = spec_tuple
+            cls._SPEC_CACHE[key] = tuple(specs)
         return specs
 
     @classmethod

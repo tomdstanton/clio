@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use clio in your work, please cite it using the following metadata."
+title: "clio: Lightweight, zero-dependency, agent-native CLI framework for Python 3.14+."
+type: software
+authors:
+  - name: "Tom Stanton"
+    email: "tomdstanton@gmail.com"
+repository-code: "https://github.com/tomdstanton/clio"
+url: "https://tomdstanton.github.io/clio/"
+license: "GPL-3.0-only"

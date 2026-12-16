@@ -1,3 +1,5 @@
+r"""ANSI terminal styling, composable `Style` prefixes, `BoxStyle` glyphs, and `Colors` helpers."""
+
 import os
 import re
 import sys
@@ -5,23 +7,6 @@ import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import ClassVar, Literal, Self
-
-
-def _detect_color_support() -> bool:
-    r"""Detect whether the current terminal environment supports ANSI color output.
-
-    Respects `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, and TTY status.
-
-    Returns:
-        bool: `True` if ANSI styling should be enabled by default.
-    """
-    if os.environ.get("NO_COLOR"):
-        return False
-    if os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE"):
-        return True
-    if os.environ.get("TERM") == "dumb":
-        return False
-    return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,7 +157,24 @@ class Colors:
         STRIKETHROUGH (str): ANSI strikethrough text formatting sequence.
     """
 
-    ENABLED: ClassVar[bool] = _detect_color_support()
+    ENABLED: ClassVar[bool]
+
+    @staticmethod
+    def _detect_color_support() -> bool:
+        r"""Detect whether the current terminal environment supports ANSI color output.
+
+        Respects `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, and TTY status.
+
+        Returns:
+            bool: `True` if ANSI styling should be enabled by default.
+        """
+        if os.environ.get("NO_COLOR"):
+            return False
+        if os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE"):
+            return True
+        if os.environ.get("TERM") == "dumb":
+            return False
+        return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
 
     _ANSI_RE: ClassVar[re.Pattern[str]] = re.compile(r"\x1b\[[0-9;]*m")
     _WRAP_TOKEN_RE: ClassVar[re.Pattern[str]] = re.compile(
@@ -765,3 +767,6 @@ class Colors:
     def muted(cls, text: str) -> str:
         r"""Format text with semantic muted styling (dim)."""
         return cls.wrap(text, cls.DIM)
+
+
+Colors.ENABLED = Colors._detect_color_support()

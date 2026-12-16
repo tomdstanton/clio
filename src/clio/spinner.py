@@ -1,3 +1,5 @@
+r"""Zero-dependency sync, async, and decorator terminal spinner (`Spinner`, `SpinnerConfig`)."""
+
 import functools
 import inspect
 import os
@@ -7,12 +9,10 @@ import time
 import types
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Self, TextIO, cast
+from typing import Any, ClassVar, Self, TextIO, cast
 
-from clio.agent import _ACTIVE_MESSAGE_SINK, AgentMessage, _detect_agent_mode
+from clio.agent import AgentMessage, AgentResult
 from clio.color import Colors, Style
-
-_DEFAULT_SPINNER_STYLE = Style(fg=Colors.CYAN, bold=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,25 +27,28 @@ class SpinnerConfig:
         style (Style): ANSI style applied to active animation frames.
     """
 
+    DEFAULT_STYLE: ClassVar[Style] = Style(fg=Colors.CYAN, bold=True)
+    DEFAULT: ClassVar[SpinnerConfig]
+
     frames: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
     interval: float = 0.08
     success_symbol: str = "✔"
     error_symbol: str = "✖"
-    style: Style = _DEFAULT_SPINNER_STYLE
+    style: Style = DEFAULT_STYLE
 
 
-_DEFAULT_SPINNER_CONFIG = SpinnerConfig()
+SpinnerConfig.DEFAULT = SpinnerConfig()
 
 
 class Spinner:
-    r"""Zero-dependency sync and async terminal spinner with automatic agent/TTY adaptation.
+    r"""Zero-dependency sync, async, and decorator terminal spinner with automatic agent/TTY adaptation.
 
-    Supports both synchronous (`with Spinner(...)`) and asynchronous (`async with Spinner(...)`)
-    context management using a lightweight `threading.Event` daemon timer so animations remain
-    responsive even during GIL-releasing native C/Rust/Polars/Numba calls.
+    Supports synchronous context management (`with Spinner("..."):`), asynchronous context
+    management (`async with Spinner("..."):`), and direct sync/async function decoration
+    (`@Spinner("...")`) using a lightweight `threading.Event` daemon timer.
 
     Automatically disables carriage-return (`\r`) and cursor-hide animations when `CLIO_AGENT=1`
-    is set, when the output stream is not an interactive TTY, or when `--json` / MCP capture
+    is set, when the output stream is not an interactive TTY, or when `--json` capture
     is active.
     """
 
@@ -67,7 +70,7 @@ class Spinner:
         self,
         message: str,
         *,
-        config: SpinnerConfig = _DEFAULT_SPINNER_CONFIG,
+        config: SpinnerConfig = SpinnerConfig.DEFAULT,
         stream: TextIO | None = None,
         agent_mode: bool | None = None,
         show_elapsed: bool = True,
@@ -97,9 +100,9 @@ class Spinner:
         return sys.stderr if self._stream is None else self._stream
 
     def _is_interactive_tty(self, stream: TextIO) -> bool:
-        if _ACTIVE_MESSAGE_SINK.get() is not None:
+        if AgentResult._ACTIVE_MESSAGE_SINK.get() is not None:
             return False
-        is_agent = _detect_agent_mode() if self._agent_mode is None else self._agent_mode
+        is_agent = AgentResult.detect_agent_mode() if self._agent_mode is None else self._agent_mode
         if is_agent:
             return False
         if os.environ.get("TERM") == "dumb":
@@ -213,7 +216,7 @@ class Spinner:
                 final_msg = self._message
 
         elapsed_suffix = self._format_elapsed()
-        sink = _ACTIVE_MESSAGE_SINK.get()
+        sink = AgentResult._ACTIVE_MESSAGE_SINK.get()
         if sink is not None:
             clean_msg = Colors.strip_ansi(final_msg).strip()
             level = "info" if ok else "error"
@@ -241,42 +244,49 @@ class Spinner:
         r"""Exit the spinner from an asynchronous `async with` block."""
         self.__exit__(exc_type, exc_val, exc_tb)
 
+    def __call__[**P, R](self, fn: Callable[P, R]) -> Callable[P, R]:
+        r"""Decorate a synchronous or asynchronous callable with a fresh per-call `Spinner`.
 
-def spinner[**P, R](
-    message: str,
-    *,
-    config: SpinnerConfig = _DEFAULT_SPINNER_CONFIG,
-    show_elapsed: bool = True,
-) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    r"""Decorate a synchronous or asynchronous callable with a live terminal [`Spinner`][clio.spinner.Spinner].
+        Preserves `__wrapped__` via `functools.wraps` so `annotationlib` and
+        [`DocstringParser`][clio.docstr.DocstringParser] continue to introspect the
+        underlying signature cleanly.
 
-    Detects `inspect.iscoroutinefunction` once at decoration time and preserves `__wrapped__`
-    so `annotationlib` and `DocstringParser` continue to inspect the underlying signature cleanly.
+        Args:
+            fn (Callable[P, R]): Target sync or `async def` callable to wrap.
 
-    Args:
-        message (str): Status message displayed while the callable runs.
-        config (SpinnerConfig): Optional visual and timing configuration.
-        show_elapsed (bool): Whether to display elapsed execution time on completion.
+        Returns:
+            Callable[P, R]: Type-preserving wrapped callable.
+        """
+        message = self._message
+        config = self._config
+        stream = self._stream
+        agent_mode = self._agent_mode
+        show_elapsed = self._show_elapsed
 
-    Returns:
-        Callable[[Callable[P, R]], Callable[P, R]]: Type-preserving function or coroutine decorator.
-    """
-
-    def _decorator(fn: Callable[P, R]) -> Callable[P, R]:
         if inspect.iscoroutinefunction(fn):
 
             @functools.wraps(fn)
             async def _async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
-                async with Spinner(message, config=config, show_elapsed=show_elapsed):
+                async with type(self)(
+                    message,
+                    config=config,
+                    stream=stream,
+                    agent_mode=agent_mode,
+                    show_elapsed=show_elapsed,
+                ):
                     return await fn(*args, **kwargs)
 
             return cast(Callable[P, R], _async_wrapper)
 
         @functools.wraps(fn)
         def _sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            with Spinner(message, config=config, show_elapsed=show_elapsed):
+            with type(self)(
+                message,
+                config=config,
+                stream=stream,
+                agent_mode=agent_mode,
+                show_elapsed=show_elapsed,
+            ):
                 return fn(*args, **kwargs)
 
         return _sync_wrapper
-
-    return _decorator

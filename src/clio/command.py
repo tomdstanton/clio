@@ -1,70 +1,22 @@
+r"""Strict command hierarchy (`BaseCommand`, `CommandGroup`, `Command`) and class/dataclass/function adapters."""
+
 import dataclasses
+import enum
+import importlib
 import inspect
-import os
-import types
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Self, override
+from typing import Any, ClassVar, Self, override
 
-from clio.agent import ToolSpec
+from clio.arg import ParameterSpec
 from clio.color import Colors
-from clio.docstr import DocstringParser, DocstringSpec, ParameterSpec
+from clio.docstr import DocstringParser
+from clio.help import HelpFormatter
 from clio.markdown import MarkdownWriter
-from clio.parser import _DEFAULT_FORMATTER, HelpFormatter, ScanPlan, _clone_default
-
-if TYPE_CHECKING:
-    from clio.cli import Cli
+from clio.parser import ScanPlan
+from clio.plan import CallPlan, CommandSpec, DataclassBinding
 
 type CommandTarget = BaseCommand | type[Any] | Callable[..., Any]
-
-
-def _get_cmd_meta(target_cls: type[Any], attr: str, default: Any = "") -> Any:
-    r"""Extract class-level command metadata (`name`, `aliases`, `description`, `help_text`) safely.
-
-    Handles `@dataclass(slots=True)` classes where slotted attributes become `member_descriptor`
-    objects and distinguishes `init=True` CLI fields from command metadata without evaluating `__annotate__`.
-    """
-    if dataclasses.is_dataclass(target_cls):
-        for f in dataclasses.fields(target_cls):
-            if f.name == attr:
-                if f.init:
-                    return default
-                if f.default is not dataclasses.MISSING:
-                    return f.default
-                if f.default_factory is not dataclasses.MISSING:
-                    return f.default_factory()
-                return default
-
-    val = getattr(target_cls, attr, default)
-    if isinstance(val, types.MemberDescriptorType):
-        return default
-    return val
-
-
-def _coerce_subcommand(cmd: CommandTarget) -> BaseCommand:
-    r"""Instantiate a `BaseCommand` class or wrap a `@dataclass` or function into a `BaseCommand` instance."""
-    if isinstance(cmd, BaseCommand):
-        return cmd
-    if isinstance(cmd, type):
-        if issubclass(cmd, BaseCommand):
-            base_cls: type[BaseCommand] = cmd
-            if dataclasses.is_dataclass(cmd):
-                inst: BaseCommand = object.__new__(base_cls)
-                for f in dataclasses.fields(cmd):
-                    if f.default is not dataclasses.MISSING:
-                        object.__setattr__(inst, f.name, f.default)
-                    elif f.default_factory is not dataclasses.MISSING:
-                        object.__setattr__(inst, f.name, f.default_factory())
-                BaseCommand.__init__(inst)
-                return inst
-            return cmd()
-        if dataclasses.is_dataclass(cmd):
-            return Command.from_dataclass(cmd)
-        raise TypeError(f"Expected a BaseCommand, CommandGroup, @dataclass, or function, got {cmd!r}")
-    if callable(cmd):
-        return Command.from_function(cmd)
-    raise TypeError(f"Expected a BaseCommand, CommandGroup, @dataclass, or function, got {cmd!r}")
 
 
 class _LazyCommandEntry:
@@ -86,20 +38,28 @@ class _LazyCommandEntry:
                     raise TypeError(f"Can't instantiate abstract command class {target.__name__}")
                 self._raw = target
                 self._instance = None
-                self.name = str(_get_cmd_meta(target, "name", "") or target.__name__.lower())
-                self.aliases = tuple(_get_cmd_meta(target, "aliases", ()) or ())
+                self.name = str(CommandSpec.get_cmd_meta(target, "name", "") or target.__name__.lower())
+                self.aliases = tuple(CommandSpec.get_cmd_meta(target, "aliases", ()) or ())
                 return
             if dataclasses.is_dataclass(target):
-                if "__call__" not in target.__dict__:
+                if not DocstringParser.has_custom_call(target):
                     raise TypeError(
                         f"Dataclass {target.__name__!r} must either define '__call__' or be wrapped with Command.from_dataclass()."
                     )
                 self._raw = target
                 self._instance = None
-                self.name = str(_get_cmd_meta(target, "name", "") or target.__name__.lower())
-                self.aliases = tuple(_get_cmd_meta(target, "aliases", ()) or ())
+                self.name = str(CommandSpec.get_cmd_meta(target, "name", "") or target.__name__.lower())
+                self.aliases = tuple(CommandSpec.get_cmd_meta(target, "aliases", ()) or ())
                 return
-            raise TypeError(f"Expected a BaseCommand, CommandGroup, @dataclass, or function, got {target!r}")
+            if BaseCommand.is_static_namespace(target):
+                self._raw = target
+                self._instance = None
+                self.name = str(CommandSpec.get_cmd_meta(target, "name", "") or target.__name__.lower())
+                self.aliases = tuple(CommandSpec.get_cmd_meta(target, "aliases", ()) or ())
+                return
+            raise TypeError(
+                f"Expected a BaseCommand, CommandGroup, @dataclass, static namespace class, or function, got {target!r}"
+            )
 
         if callable(target):
             unwrapped = inspect.unwrap(target)
@@ -112,329 +72,31 @@ class _LazyCommandEntry:
             self.aliases = (raw_name.replace("_", "-"),) if "_" in raw_name else ()
             return
 
-        raise TypeError(f"Expected a BaseCommand, CommandGroup, @dataclass, or function, got {target!r}")
+        raise TypeError(
+            f"Expected a BaseCommand, CommandGroup, @dataclass, static namespace class, or function, got {target!r}"
+        )
 
     def summary(self) -> str:
         r"""Return single-line command summary text without evaluating parameter annotations."""
         if self._instance is not None:
             return self._instance.help_text or self._instance.description
         if isinstance(self._raw, type):
-            explicit_help = str(_get_cmd_meta(self._raw, "help_text", ""))
+            explicit_help = str(CommandSpec.get_cmd_meta(self._raw, "help_text", ""))
             if explicit_help:
                 return explicit_help
-            explicit_desc = str(_get_cmd_meta(self._raw, "description", ""))
+            explicit_desc = str(CommandSpec.get_cmd_meta(self._raw, "description", ""))
             if explicit_desc:
                 return explicit_desc.strip().split("\n", 1)[0]
         _, doc_help = DocstringParser.parse_description(self._raw)
         return doc_help
 
-    def resolve(self, cli: Cli | None = None) -> BaseCommand:
+    def resolve(self, cli: Any = None) -> BaseCommand:
         r"""Instantiate (if needed) and bind the underlying `BaseCommand`."""
         if self._instance is None:
-            self._instance = _coerce_subcommand(self._raw)
+            self._instance = BaseCommand.coerce_subcommand(self._raw)
         if cli is not None:
-            self._instance.cli = cli
+            object.__setattr__(self._instance, "cli", cli)
         return self._instance
-
-
-@dataclass(frozen=True, slots=True)
-class DataclassBinding:
-    r"""Immutable descriptor for constructing a `@dataclass` parameter from parsed CLI flags.
-
-    Attributes:
-        param_name (str): Parameter name on `Command.__call__`.
-        dc_cls (type[Any]): Target `@dataclass` type to instantiate.
-        field_names (tuple[str, ...]): Dataclass `init=True` field names to extract from parsed values.
-        is_positional_only (bool): Whether the parameter is positional-only in `__call__`.
-    """
-
-    param_name: str
-    dc_cls: type[Any]
-    field_names: tuple[str, ...]
-    is_positional_only: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class CallPlan:
-    r"""Immutable, pre-compiled execution dispatch plan for `Command.__call__`.
-
-    Eliminates runtime `inspect.signature`, `annotationlib`, and `Namespace` overhead
-    when invoking synchronous or asynchronous commands.
-
-    Attributes:
-        has_custom_call (bool): Whether `__call__` was overridden on the command class.
-        is_async (bool): Whether `__call__` is an `async def` coroutine function.
-        pos_params (tuple[str, ...]): Positional-only parameter names in declaration order.
-        kw_params (tuple[str, ...]): Keyword-capable parameter names.
-        dc_bindings (tuple[DataclassBinding, ...]): Nested `@dataclass` parameter bindings.
-        self_dc_fields (tuple[str, ...]): Field names when the `Command` class itself is a `@dataclass`.
-        has_var_kw (bool): Whether `__call__` accepts `**kwargs`.
-        consumed_names (frozenset[str]): Parameter names explicitly bound by parameters or dataclass fields.
-        simple_kw_names (tuple[str, ...]): Fast-path parameter names when only standard keyword parameters are used.
-    """
-
-    has_custom_call: bool = False
-    is_async: bool = False
-    pos_params: tuple[str, ...] = ()
-    kw_params: tuple[str, ...] = ()
-    dc_bindings: tuple[DataclassBinding, ...] = ()
-    self_dc_fields: tuple[str, ...] = ()
-    has_var_kw: bool = False
-    consumed_names: frozenset[str] = frozenset()
-    simple_kw_names: tuple[str, ...] = ()
-
-    @classmethod
-    def compile_callable(
-        cls,
-        call_fn: Callable[..., Any],
-        *,
-        owner: Any = None,
-        allow_self_dc: bool = False,
-    ) -> Self:
-        r"""Compile a stateless `CallPlan` for an arbitrary sync or `async` callable using `annotationlib`."""
-        unwrapped = inspect.unwrap(call_fn)
-        is_async = inspect.iscoroutinefunction(call_fn) or inspect.iscoroutinefunction(unwrapped)
-        eval_owner: Any = owner if owner is not None else unwrapped
-        sig, hints = DocstringParser.inspect_callable(call_fn, owner=eval_owner)
-
-        params = [p for idx, p in enumerate(sig.parameters.values()) if not (idx == 0 and p.name in ("self", "cls"))]
-        non_var_params = [
-            p for p in params if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-        ]
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-
-        pos_list: list[str] = []
-        kw_list: list[str] = []
-        dc_list: list[DataclassBinding] = []
-        consumed: set[str] = set()
-
-        for param in params:
-            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-                continue
-            raw_ann = hints.get(param.name, param.annotation)
-            ann, _, _ = DocstringParser._unwrap_annotation(raw_ann, owner=eval_owner)
-
-            if isinstance(ann, type) and dataclasses.is_dataclass(ann):
-                f_names = tuple(f.name for f in dataclasses.fields(ann) if f.init)
-                is_pos_only = param.kind == inspect.Parameter.POSITIONAL_ONLY
-                dc_list.append(
-                    DataclassBinding(
-                        param_name=param.name,
-                        dc_cls=ann,
-                        field_names=f_names,
-                        is_positional_only=is_pos_only,
-                    )
-                )
-                if is_pos_only:
-                    pos_list.append(param.name)
-                consumed.update(f_names)
-                continue
-
-            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
-                pos_list.append(param.name)
-                consumed.add(param.name)
-            elif param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
-                kw_list.append(param.name)
-                consumed.add(param.name)
-
-        self_dc_fields: tuple[str, ...] = ()
-        if (
-            allow_self_dc
-            and not non_var_params
-            and not has_var_kw
-            and isinstance(owner, type)
-            and dataclasses.is_dataclass(owner)
-        ):
-            self_dc_fields = tuple(f.name for f in dataclasses.fields(owner) if f.init)
-            consumed.update(self_dc_fields)
-
-        pos_tuple = tuple(pos_list)
-        kw_tuple = tuple(kw_list)
-        dc_tuple = tuple(dc_list)
-        simple_kw: tuple[str, ...] = ()
-        if kw_tuple and not pos_tuple and not dc_tuple and not self_dc_fields and not has_var_kw:
-            simple_kw = kw_tuple
-
-        return cls(
-            has_custom_call=True,
-            is_async=is_async,
-            pos_params=pos_tuple,
-            kw_params=kw_tuple,
-            dc_bindings=dc_tuple,
-            self_dc_fields=self_dc_fields,
-            has_var_kw=has_var_kw,
-            consumed_names=frozenset(consumed),
-            simple_kw_names=simple_kw,
-        )
-
-    @classmethod
-    def compile(cls, cmd_cls: type[BaseCommand]) -> Self:
-        r"""Compile a stateless `CallPlan` from a command class's `__call__` method using `annotationlib`.
-
-        Args:
-            cmd_cls (type[BaseCommand]): Target command class to inspect.
-
-        Returns:
-            Self: Compiled `CallPlan` instance.
-        """
-        if not any("__call__" in b.__dict__ and not DocstringParser._is_ignored_base(b) for b in cmd_cls.__mro__):
-            return cls(has_custom_call=False)
-        call_fn = cmd_cls.__call__
-        if getattr(call_fn, "__isabstractmethod__", False):
-            return cls(has_custom_call=False)
-        return cls.compile_callable(call_fn, owner=cmd_cls, allow_self_dc=True)
-
-    def invoke_callable(self, fn: Callable[..., Any], values: Mapping[str, Any]) -> Any:
-        r"""Execute `fn` using the pre-compiled parameter binding plan.
-
-        Args:
-            fn (Callable[..., Any]): Target callable to invoke.
-            values (Mapping[str, Any]): Coerced CLI argument dictionary.
-
-        Returns:
-            Any: Return value (or coroutine when `is_async` is `True`) produced by `fn`.
-        """
-        if self.simple_kw_names:
-            return fn(**{name: values[name] for name in self.simple_kw_names if name in values})
-
-        pos_args: list[Any] = []
-        kw_args: dict[str, Any] = {}
-        pos_dc_map = {b.param_name: b for b in self.dc_bindings if b.is_positional_only} if self.dc_bindings else {}
-
-        for name in self.pos_params:
-            if (dc_b := pos_dc_map.get(name)) is not None:
-                dc_kwargs = {fname: values[fname] for fname in dc_b.field_names if fname in values}
-                pos_args.append(dc_b.dc_cls(**dc_kwargs))
-            elif name in values:
-                pos_args.append(values[name])
-
-        for name in self.kw_params:
-            if name in values:
-                kw_args[name] = values[name]
-
-        for binding in self.dc_bindings:
-            if not binding.is_positional_only:
-                dc_kwargs = {fname: values[fname] for fname in binding.field_names if fname in values}
-                kw_args[binding.param_name] = binding.dc_cls(**dc_kwargs)
-
-        if self.has_var_kw:
-            consumed = self.consumed_names
-            for key, val in values.items():
-                if key not in consumed:
-                    kw_args[key] = val
-
-        return fn(*pos_args, **kw_args)
-
-    def invoke(self, command: Command, values: Mapping[str, Any]) -> Any:
-        r"""Execute `command.__call__` using the pre-compiled parameter binding plan.
-
-        Args:
-            command (Command): Active command instance.
-            values (Mapping[str, Any]): Coerced CLI argument dictionary.
-
-        Returns:
-            Any: Return value (or coroutine when `is_async` is `True`) produced by `command.__call__`.
-        """
-        if self.self_dc_fields:
-            for field_name in self.self_dc_fields:
-                if field_name in values:
-                    object.__setattr__(command, field_name, values[field_name])
-        return self.invoke_callable(command.__call__, values)
-
-    def resolve_arguments(self, values: Mapping[str, Any]) -> dict[str, Any]:
-        r"""Extract resolved command argument bindings from `values` without executing `__call__`.
-
-        Args:
-            values (Mapping[str, Any]): Coerced CLI parameter values.
-
-        Returns:
-            dict[str, Any]: Mapping of resolved parameter names to bound values.
-        """
-        if self.simple_kw_names:
-            return {name: values[name] for name in self.simple_kw_names if name in values}
-
-        if not self.has_custom_call:
-            return dict(values)
-
-        resolved: dict[str, Any] = {}
-        for field_name in self.self_dc_fields:
-            if field_name in values:
-                resolved[field_name] = values[field_name]
-
-        pos_dc_names = {b.param_name for b in self.dc_bindings if b.is_positional_only}
-        for name in self.pos_params:
-            if name not in pos_dc_names and name in values:
-                resolved[name] = values[name]
-
-        for name in self.kw_params:
-            if name in values:
-                resolved[name] = values[name]
-
-        for binding in self.dc_bindings:
-            dc_kwargs = {fname: values[fname] for fname in binding.field_names if fname in values}
-            resolved[binding.param_name] = binding.dc_cls(**dc_kwargs)
-
-        if self.has_var_kw:
-            consumed = self.consumed_names
-            for key, val in values.items():
-                if key not in consumed:
-                    resolved[key] = val
-
-        return resolved
-
-
-@dataclass(frozen=True, slots=True)
-class CommandSpec:
-    r"""Immutable, pre-compiled class metadata, scanner, and dispatch specification for a command.
-
-    Attributes:
-        name (str): Default command trigger name.
-        aliases (tuple[str, ...]): Immutable tuple of command aliases.
-        description (str): Cleaned command description text.
-        help_text (str): Single-line command summary text.
-        docstring_spec (DocstringSpec): Cached docstring and parameter introspection result.
-        call_plan (CallPlan): Pre-compiled `__call__` dispatch plan.
-        scan_plan (ScanPlan): Pre-compiled $O(1)$ CLI token scanner.
-    """
-
-    name: str
-    aliases: tuple[str, ...]
-    description: str
-    help_text: str
-    docstring_spec: DocstringSpec
-    call_plan: CallPlan
-    scan_plan: ScanPlan
-
-    @classmethod
-    def compile(cls, cmd_cls: type[BaseCommand]) -> Self:
-        r"""Compile an immutable `CommandSpec` for a `BaseCommand` subclass.
-
-        Args:
-            cmd_cls (type[BaseCommand]): Target command subclass.
-
-        Returns:
-            Self: Compiled `CommandSpec` instance.
-        """
-        doc_spec = DocstringParser.inspect(cmd_cls)
-        raw_name = str(_get_cmd_meta(cmd_cls, "name", "") or cmd_cls.__name__.lower())
-        raw_aliases = tuple(_get_cmd_meta(cmd_cls, "aliases", ()) or ())
-        raw_desc = str(_get_cmd_meta(cmd_cls, "description", "") or doc_spec.description)
-        raw_help = str(_get_cmd_meta(cmd_cls, "help_text", ""))
-        if not raw_help:
-            if doc_spec.help_text and raw_desc == doc_spec.description:
-                raw_help = doc_spec.help_text
-            elif raw_desc:
-                raw_help = raw_desc.strip().split("\n", 1)[0]
-
-        return cls(
-            name=raw_name,
-            aliases=raw_aliases,
-            description=raw_desc,
-            help_text=raw_help,
-            docstring_spec=doc_spec,
-            call_plan=CallPlan.compile(cmd_cls),
-            scan_plan=ScanPlan.compile(doc_spec.specs),
-        )
 
 
 class BaseCommand(ABC):
@@ -449,16 +111,85 @@ class BaseCommand(ABC):
         description (str): Detailed text explanation shown in command help.
         help_text (str): Brief single-line summary shown in parent subcommand tables.
         subcommands (Sequence[CommandTarget]): Declarative child subcommands (classes, dataclasses, or instances).
-        cli (Cli | None): Parent root CLI host application reference.
+        cli (Any): Parent root CLI host application reference.
     """
 
     _spec: ClassVar[CommandSpec | None] = None
+    _CLI_CLS: ClassVar[type[Any] | None] = None
 
     name: str = ""
     aliases: Sequence[str] = ()
     description: str = ""
     help_text: str = ""
     subcommands: Sequence[CommandTarget] = ()
+    cli: Any
+    _sub_entries: list[_LazyCommandEntry]
+    _sub_route_map: dict[str, _LazyCommandEntry]
+
+    @classmethod
+    def _get_cli_cls(cls) -> type[Any]:
+        r"""Return the registered root `Cli` class without introducing a static import cycle."""
+        if cls._CLI_CLS is None:
+            cls._CLI_CLS = importlib.import_module("clio.cli").Cli
+        return cls._CLI_CLS
+
+    @staticmethod
+    def is_static_namespace(target: Any) -> bool:
+        r"""Return `True` when `target` is a static namespace class exposing public `@classmethod`/`@staticmethod`s."""
+        if not isinstance(target, type):
+            return False
+        if issubclass(target, (BaseCommand, BaseException, enum.Enum)) or target.__name__ == "Cli":
+            return False
+        if dataclasses.is_dataclass(target) or getattr(target, "_is_protocol", False):
+            return False
+        if DocstringParser.has_custom_call(target):
+            return False
+
+        blocks_instantiation = "__new__" in target.__dict__
+        has_custom_init = any(
+            "__init__" in b.__dict__ and not DocstringParser._is_ignored_base(b) for b in target.__mro__
+        )
+        if has_custom_init and not blocks_instantiation:
+            return False
+
+        if any(not k.startswith("_") and type(v).__name__ == "Cli" for k, v in target.__dict__.items()):
+            return False
+
+        return any(
+            not attr.startswith("_") and isinstance(raw, (staticmethod, classmethod))
+            for attr, raw in target.__dict__.items()
+        )
+
+    @classmethod
+    def coerce_subcommand(cls, cmd: CommandTarget) -> BaseCommand:
+        r"""Instantiate a `BaseCommand` class or wrap a `@dataclass`, static namespace, or callable."""
+        if isinstance(cmd, BaseCommand):
+            return cmd
+        if isinstance(cmd, type):
+            if issubclass(cmd, BaseCommand):
+                base_cls: type[BaseCommand] = cmd
+                if dataclasses.is_dataclass(cmd):
+                    inst: BaseCommand = object.__new__(base_cls)
+                    for f in dataclasses.fields(cmd):
+                        if f.default is not dataclasses.MISSING:
+                            object.__setattr__(inst, f.name, f.default)
+                        elif f.default_factory is not dataclasses.MISSING:
+                            object.__setattr__(inst, f.name, f.default_factory())
+                    BaseCommand.__init__(inst)
+                    return inst
+                return cmd()
+            if dataclasses.is_dataclass(cmd):
+                return Command.from_dataclass(cmd)
+            if cls.is_static_namespace(cmd):
+                return CommandGroup.from_namespace(cmd)
+            raise TypeError(
+                f"Expected a BaseCommand, CommandGroup, @dataclass, static namespace class, or function, got {cmd!r}"
+            )
+        if callable(cmd):
+            return Command.from_function(cmd)
+        raise TypeError(
+            f"Expected a BaseCommand, CommandGroup, @dataclass, static namespace class, or function, got {cmd!r}"
+        )
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         r"""Reset `_spec` slot on subclass definition for lazy compilation via `get_spec()`."""
@@ -481,19 +212,23 @@ class BaseCommand(ABC):
     def __init__(self) -> None:
         r"""Initialize command instance from pre-compiled `CommandSpec` and index subcommands lazily."""
         spec = type(self).get_spec()
-        self.cli: Cli | None = None
+        object.__setattr__(self, "cli", None)
 
-        self.name = self.name or spec.name
-        self.aliases: list[str] = list(self.aliases) if self.aliases else list(spec.aliases)
-        self.description = self.description or spec.description
-        if not self.help_text:
+        raw_name = getattr(self, "name", "")
+        object.__setattr__(self, "name", raw_name or spec.name)
+        raw_aliases = getattr(self, "aliases", ())
+        object.__setattr__(self, "aliases", list(raw_aliases) if raw_aliases else list(spec.aliases))
+        raw_desc = getattr(self, "description", "")
+        object.__setattr__(self, "description", raw_desc or spec.description)
+        raw_help = getattr(self, "help_text", "")
+        if not raw_help:
             if spec.help_text and self.description == spec.description:
-                self.help_text = spec.help_text
+                object.__setattr__(self, "help_text", spec.help_text)
             elif self.description:
-                self.help_text = self.description.strip().split("\n", 1)[0]
+                object.__setattr__(self, "help_text", self.description.strip().split("\n", 1)[0])
 
-        self._sub_entries: list[_LazyCommandEntry] = []
-        self._sub_route_map: dict[str, _LazyCommandEntry] = {}
+        object.__setattr__(self, "_sub_entries", [])
+        object.__setattr__(self, "_sub_route_map", {})
 
         cls_subcommands: Sequence[CommandTarget] = ()
         for base in type(self).__mro__:
@@ -512,14 +247,7 @@ class BaseCommand(ABC):
         r"""Hook for subclasses to register child subcommands via [`add_subcommand`][clio.command.BaseCommand.add_subcommand]."""
 
     def add_subcommand(self, *commands: CommandTarget) -> Self:
-        r"""Lazily index one or more child subcommands (classes, dataclasses, or instances) without compiling specs.
-
-        Args:
-            *commands (CommandTarget): Subcommands to register.
-
-        Returns:
-            Self: The command instance for method chaining.
-        """
+        r"""Lazily index one or more child subcommands without compiling parameter specs."""
         for cmd in commands:
             entry = _LazyCommandEntry(cmd)
             self._sub_entries.append(entry)
@@ -556,11 +284,7 @@ class BaseCommand(ABC):
         return type(self).get_spec().scan_plan
 
     def get_parameter_specs(self) -> tuple[ParameterSpec, ...]:
-        r"""Return all `ParameterSpec` items for this command.
-
-        Returns:
-            tuple[ParameterSpec, ...]: Ordered tuple of parameter specifications.
-        """
+        r"""Return all `ParameterSpec` items for this command."""
         return type(self).get_spec().docstring_spec.specs
 
     def format_usage(
@@ -570,7 +294,7 @@ class BaseCommand(ABC):
         formatter: HelpFormatter | None = None,
     ) -> str:
         r"""Format the single-line CLI usage synopsis for this command."""
-        fmt = formatter or (self.cli.config.formatter if self.cli is not None else _DEFAULT_FORMATTER)
+        fmt = formatter or (self.cli.config.formatter if self.cli is not None else HelpFormatter.DEFAULT)
         full_prog = f"{prog_prefix} {self.name}".strip() if self.name else prog_prefix.strip()
         scan_plan = self.get_scan_plan()
         return fmt.format_usage(
@@ -587,7 +311,7 @@ class BaseCommand(ABC):
         formatter: HelpFormatter | None = None,
     ) -> str:
         r"""Format complete ANSI help output for this command."""
-        fmt = formatter or (self.cli.config.formatter if self.cli is not None else _DEFAULT_FORMATTER)
+        fmt = formatter or (self.cli.config.formatter if self.cli is not None else HelpFormatter.DEFAULT)
         enable_agent = self.cli.config.enable_agent_flags if self.cli is not None else False
         is_agent = self.cli.agent_mode if self.cli is not None else None
         full_prog = f"{prog_prefix} {self.name}".strip() if self.name else prog_prefix.strip()
@@ -599,7 +323,6 @@ class BaseCommand(ABC):
             subcommands_title=f"'{self.name}' subcommands",
             has_version=False,
             enable_agent_flags=enable_agent,
-            allow_mcp=False,
             agent_mode=is_agent,
         )
 
@@ -610,128 +333,54 @@ class BaseCommand(ABC):
         prog_prefix: str = "",
         include_global_options: bool = False,
     ) -> str:
-        r"""Generate zero-dependency GitHub-flavored Markdown documentation for this command and its subcommands.
-
-        Args:
-            heading_level (int): Markdown heading depth (`1` for `#`, `2` for `##`, etc.).
-            prog_prefix (str): Parent program/command prefix string.
-            include_global_options (bool): Whether to include `-h/--help` and `-V/--verbose` in option tables.
-
-        Returns:
-            str: Formatted Markdown reference documentation.
-        """
+        r"""Generate zero-dependency GitHub-flavored Markdown documentation for this command and its subcommands."""
         full_prog = f"{prog_prefix} {self.name}".strip()
         scan_plan = self.get_scan_plan()
         extra_opts = MarkdownWriter.global_option_rows(shadowed=scan_plan.flag_map) if include_global_options else ()
         alias_line = f"*Aliases:* {', '.join(f'`{a}`' for a in self.aliases)}" if self.aliases else None
+        desc_parts = [p for p in (alias_line, self.description) if p]
 
-        md = (
-            MarkdownWriter()
-            .heading(f"`{full_prog}`", level=heading_level)
-            .paragraph(alias_line)
-            .paragraph(self.description)
-            .code_block(self.format_usage(prog_prefix=prog_prefix))
-            .parameter_sections(scan_plan.positionals, scan_plan.options, extra_option_rows=extra_opts)
-        )
-        if self.has_subcommands():
-            resolved_subs = self.get_subcommands()
-            md.command_table(
-                [(s.name, s.aliases, s.help_text or s.description) for s in resolved_subs],
-                col_label="Subcommand",
-                title="Subcommands",
+        resolved_subs = self.get_subcommands() if self.has_subcommands() else ()
+        sub_rows = [(s.name, s.aliases, s.help_text or s.description) for s in resolved_subs]
+        child_blocks = [
+            sub_cmd.to_markdown(
+                heading_level=heading_level + 1,
+                prog_prefix=full_prog,
+                include_global_options=include_global_options,
             )
-            for sub_cmd in resolved_subs:
-                md.raw(
-                    sub_cmd.to_markdown(
-                        heading_level=heading_level + 1,
-                        prog_prefix=full_prog,
-                        include_global_options=include_global_options,
-                    )
-                )
-        return md.render()
+            for sub_cmd in resolved_subs
+        ]
+        return MarkdownWriter.render_command_docs(
+            heading=f"`{full_prog}`",
+            level=heading_level,
+            description="\n\n".join(desc_parts),
+            usage=self.format_usage(prog_prefix=prog_prefix),
+            positionals=scan_plan.positionals,
+            options=scan_plan.options,
+            subcommands=sub_rows,
+            child_blocks=child_blocks,
+            extra_option_rows=extra_opts,
+        )
 
-    def resolve_arguments(self, values: Mapping[str, Any]) -> dict[str, Any]:
-        r"""Resolve parsed parameter values into bound command arguments without executing `__call__`.
+    def validate_scanned_values(
+        self,
+        values: Mapping[str, Any],
+        provided: frozenset[str] | None = None,
+    ) -> list[str]:
+        r"""Return missing conditional required flag labels for any active optional `@dataclass` bindings."""
+        return type(self).get_spec().call_plan.missing_required_flags(values, provided)
 
-        Args:
-            values (Mapping[str, Any]): Coerced CLI parameter dictionary.
-
-        Returns:
-            dict[str, Any]: Dictionary of resolved parameter names and values.
-        """
-        return type(self).get_spec().call_plan.resolve_arguments(values)
-
-    def _prepare_argument_dict(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        specs = self.get_parameter_specs()
-        values: dict[str, Any] = {}
-
-        for spec in specs:
-            if spec.name in arguments and arguments[spec.name] is not None:
-                values[spec.name] = spec.coerce_value(arguments[spec.name])
-            elif spec.name in arguments and arguments[spec.name] is None:
-                if spec.is_optional:
-                    values[spec.name] = None
-                else:
-                    raise ValueError(f"Argument '{spec.name}' cannot be null.")
-            else:
-                meta = spec.arg_meta
-                if meta is not None and meta.env and meta.env in os.environ:
-                    values[spec.name] = spec._coerce_env_value(os.environ[meta.env])
-                elif spec.has_default:
-                    values[spec.name] = _clone_default(spec.default)
-                elif spec.is_optional:
-                    values[spec.name] = None
-                else:
-                    raise ValueError(f"Missing required argument: '{spec.name}'")
-
-        for extra_key, extra_val in arguments.items():
-            if extra_key not in values:
-                values[extra_key] = extra_val
-
-        return values
-
-    def invoke_with_arguments(self, arguments: Mapping[str, Any]) -> Any:
-        r"""Validate and coerce a dictionary of arguments and execute this command.
-
-        For `async` commands, returns the unawaited coroutine object (use
-        [`invoke_with_arguments_async`][clio.command.BaseCommand.invoke_with_arguments_async]
-        to await directly).
-
-        Args:
-            arguments (Mapping[str, Any]): Input arguments keyed by parameter name.
-
-        Returns:
-            Any: Return value (or coroutine) produced by the command callable.
-
-        Raises:
-            ValueError: If required arguments are missing or invalid values are supplied.
-            TypeError: If called on a non-executable `CommandGroup`.
-        """
-        if not isinstance(self, Command):
-            raise TypeError(f"Command {self.name!r} is not executable.")
-        values = self._prepare_argument_dict(arguments)
-        return self._invoke_values(values)
-
-    async def invoke_with_arguments_async(self, arguments: Mapping[str, Any]) -> Any:
-        r"""Validate, coerce, and asynchronously execute this command (supporting both sync and `async` commands).
-
-        Args:
-            arguments (Mapping[str, Any]): Input arguments keyed by parameter name.
-
-        Returns:
-            Any: Resolved return value of the command callable.
-        """
-        result = self.invoke_with_arguments(arguments)
-        if inspect.iscoroutine(result):
-            return await result
-        return result
+    def resolve_arguments(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        r"""Resolve parsed parameter values into bound command arguments without executing `__call__`."""
+        return type(self).get_spec().call_plan.resolve_arguments(values, provided=provided)
 
     def to_json_schema(self) -> dict[str, Any]:
-        r"""Generate a JSON Schema representation of this command and any nested subcommands.
-
-        Returns:
-            dict[str, Any]: JSON Schema dictionary (`type: "object"`, `properties`, `required`, etc.).
-        """
+        r"""Generate a JSON Schema representation of this command and any nested subcommands."""
         specs = self.get_parameter_specs()
         properties: dict[str, Any] = {}
         required: list[str] = []
@@ -756,102 +405,13 @@ class BaseCommand(ABC):
             schema["subcommands"] = {sub.name: sub.to_json_schema() for sub in resolved_subs}
         return schema
 
-    def to_tool(
-        self,
-        *,
-        prefix: str = "",
-        command_path: tuple[str, ...] = (),
-    ) -> ToolSpec:
-        r"""Convert this command into an LLM / MCP [`ToolSpec`][clio.agent.ToolSpec] definition.
-
-        Args:
-            prefix (str): Optional name prefix for nested subcommands (e.g. `"branch"`).
-            command_path (tuple[str, ...]): Sequence of parent command names leading to this command.
-
-        Returns:
-            ToolSpec: Frozen tool specification with `name`, `description`, and `input_schema`.
-        """
-        specs = self.get_parameter_specs()
-        properties: dict[str, Any] = {}
-        required: list[str] = []
-        for spec in specs:
-            properties[spec.name] = spec.to_json_schema()
-            if spec.is_required:
-                required.append(spec.name)
-
-        raw_tool_name = f"{prefix}_{self.name}" if prefix else self.name
-        tool_name = raw_tool_name.strip("_").replace("-", "_").replace(" ", "_")
-        full_path = (*command_path, self.name) if command_path else (self.name,)
-
-        input_schema: dict[str, Any] = {
-            "type": "object",
-            "properties": properties,
-            "required": required,
-            "additionalProperties": False,
-        }
-        desc = Colors.strip_ansi(self.description or self.help_text).strip()
-        return ToolSpec(
-            name=tool_name,
-            description=desc,
-            input_schema=input_schema,
-            command_path=full_path,
-        )
-
-    def _iter_tool_bindings(
-        self,
-        *,
-        prefix: str = "",
-        command_path: tuple[str, ...] = (),
-    ) -> list[tuple[ToolSpec, BaseCommand]]:
-        r"""Collect `(ToolSpec, leaf_command)` pairs across this command and any nested subcommands."""
-        bindings: list[tuple[ToolSpec, BaseCommand]] = []
-        current_prefix = f"{prefix}_{self.name}" if prefix else self.name
-        current_path = (*command_path, self.name)
-
-        if self._is_executable():
-            bindings.append((self.to_tool(prefix=prefix, command_path=command_path), self))
-
-        for sub_cmd in self.get_subcommands():
-            bindings.extend(
-                sub_cmd._iter_tool_bindings(
-                    prefix=current_prefix,
-                    command_path=current_path,
-                )
-            )
-        return bindings
-
-    def to_tools(
-        self,
-        *,
-        prefix: str = "",
-        command_path: tuple[str, ...] = (),
-    ) -> list[ToolSpec]:
-        r"""Flatten all executable commands in this command hierarchy into [`ToolSpec`][clio.agent.ToolSpec] definitions.
-
-        Args:
-            prefix (str): Optional name prefix for tool identifiers.
-            command_path (tuple[str, ...]): Parent command path tuple.
-
-        Returns:
-            list[ToolSpec]: List of flattened tool specifications.
-        """
-        return [spec for spec, _ in self._iter_tool_bindings(prefix=prefix, command_path=command_path)]
-
     def to_skill_md(
         self,
         *,
         prog_prefix: str = "",
         enable_agent_flags: bool = False,
     ) -> str:
-        r"""Generate an Agent `SKILL.md` document (with YAML frontmatter) for this command.
-
-        Args:
-            prog_prefix (str): Optional parent program prefix string.
-            enable_agent_flags (bool): Whether to document opt-in agent CLI flags (`--json`, `--dry-run`, etc.).
-
-        Returns:
-            str: Complete `SKILL.md` markdown content.
-        """
+        r"""Generate an Agent `SKILL.md` document (with YAML frontmatter) for this command."""
         full_prog = f"{prog_prefix} {self.name}".strip()
         tips = [
             "Set `CLIO_AGENT=1` in the environment to receive token-efficient error messages and disable interactive progress spinners.",
@@ -864,16 +424,12 @@ class BaseCommand(ABC):
                     f"Run `{full_prog} --schema` to inspect the JSON Schema for this command.",
                 )
             )
-        return (
-            MarkdownWriter()
-            .skill_header(
-                full_prog,
-                self.help_text or self.description or f"Run {full_prog} CLI command.",
-                section_title="Agent Execution Tips",
-                tips=tips,
-            )
-            .raw(self.to_markdown(heading_level=2, prog_prefix=prog_prefix))
-            .render()
+        return MarkdownWriter.render_skill_docs(
+            prog=full_prog,
+            description=self.help_text or self.description or f"Run {full_prog} CLI command.",
+            section_title="Agent Execution Tips",
+            tips=tips,
+            reference_md=self.to_markdown(heading_level=2, prog_prefix=prog_prefix),
         )
 
 
@@ -885,11 +441,42 @@ class CommandGroup(BaseCommand):
         r"""Indicate that a `CommandGroup` requires a child subcommand."""
         return False
 
+    @classmethod
+    def from_namespace(
+        cls,
+        namespace_cls: type[Any],
+        *,
+        name: str = "",
+        aliases: Sequence[str] = (),
+        description: str = "",
+        help_text: str = "",
+    ) -> CommandGroup:
+        r"""Build a `CommandGroup` exposing public `@classmethod`/`@staticmethod` members of `namespace_cls`."""
+        desc, doc_help = DocstringParser.parse_description(namespace_cls)
+        group = cls()
+        group.name = str(name or CommandSpec.get_cmd_meta(namespace_cls, "name", "") or namespace_cls.__name__.lower())
+        group.aliases = list(aliases or CommandSpec.get_cmd_meta(namespace_cls, "aliases", ()) or ())
+        group.description = str(description or CommandSpec.get_cmd_meta(namespace_cls, "description", "") or desc)
+        group.help_text = str(
+            help_text
+            or CommandSpec.get_cmd_meta(namespace_cls, "help_text", "")
+            or doc_help
+            or (group.description.strip().split("\n", 1)[0] if group.description else "")
+        )
+        for attr_name, raw_val in namespace_cls.__dict__.items():
+            if attr_name.startswith("_"):
+                continue
+            if isinstance(raw_val, (staticmethod, classmethod)):
+                bound_fn = getattr(namespace_cls, attr_name)
+                if callable(bound_fn):
+                    group.add_subcommand(bound_fn)
+        return group
+
 
 class Command(BaseCommand, ABC):
     r"""Strict abstract base class for executable synchronous or `async` CLI commands.
 
-    Subclasses must implement [`__call__`][clio.command.Command.__call__].
+    Subclasses must implement `__call__`.
     """
 
     @override
@@ -899,16 +486,16 @@ class Command(BaseCommand, ABC):
 
     @abstractmethod
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        r"""Execute command business logic for parsed arguments.
+        r"""Execute command business logic for parsed arguments."""
 
-        Args:
-            *args (Any): Positional arguments mapped from CLI parameters.
-            **kwargs (Any): Keyword arguments mapped from CLI options.
-        """
-
-    def _invoke_values(self, values: Mapping[str, Any]) -> Any:
+    def _invoke_values(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+    ) -> Any:
         r"""Dispatch parsed CLI values to `self.__call__` via the pre-compiled `CallPlan`."""
-        return type(self).get_spec().call_plan.invoke(self, values)
+        return type(self).get_spec().call_plan.invoke(self, values, provided=provided)
 
     @classmethod
     def run(
@@ -920,30 +507,14 @@ class Command(BaseCommand, ABC):
         epilog: str | None = None,
         version: str | None = None,
         catch_exceptions: Iterable[type[Exception]] = (),
-        formatter: HelpFormatter = _DEFAULT_FORMATTER,
+        formatter: HelpFormatter = HelpFormatter.DEFAULT,
         enable_agent_flags: bool = False,
         agent_mode: bool | None = None,
     ) -> Any:
-        r"""Execute this command class directly as a standalone single-command CLI application.
-
-        Args:
-            args (Sequence[str] | None): CLI tokens to parse. Defaults to `sys.argv[1:]`.
-            prog (str | None): Optional program name override.
-            description (str | None): Optional header description override.
-            epilog (str | None): Optional footer epilog text.
-            version (str | None): Optional version string enabling `-v` / `--version`.
-            catch_exceptions (Iterable[type[Exception]]): Domain exception types to trap cleanly.
-            formatter (HelpFormatter): Help formatter specification.
-            enable_agent_flags (bool): Opt in to built-in agent CLI flags (`--json`, `--dry-run`, etc.).
-            agent_mode (bool | None): Override `CLIO_AGENT=1` environment detection.
-
-        Returns:
-            Any: Return value of `__call__`, or `AgentResult` when `--json` / `--dry-run` is active.
-        """
-        from clio.cli import Cli
-
-        return Cli(
-            prog=prog or str(_get_cmd_meta(cls, "name", "") or cls.__name__.lower()),
+        r"""Execute this command class directly as a standalone single-command CLI application."""
+        cli_cls = cls._get_cli_cls()
+        return cli_cls(
+            prog=prog or str(CommandSpec.get_cmd_meta(cls, "name", "") or cls.__name__.lower()),
             description=description,
             epilog=epilog,
             version=version,
@@ -964,15 +535,14 @@ class Command(BaseCommand, ABC):
         epilog: str | None = None,
         version: str | None = None,
         catch_exceptions: Iterable[type[Exception]] = (),
-        formatter: HelpFormatter = _DEFAULT_FORMATTER,
+        formatter: HelpFormatter = HelpFormatter.DEFAULT,
         enable_agent_flags: bool = False,
         agent_mode: bool | None = None,
     ) -> Any:
         r"""Asynchronously execute this command class as a standalone single-command CLI on an active event loop."""
-        from clio.cli import Cli
-
-        return await Cli(
-            prog=prog or str(_get_cmd_meta(cls, "name", "") or cls.__name__.lower()),
+        cli_cls = cls._get_cli_cls()
+        return await cli_cls(
+            prog=prog or str(CommandSpec.get_cmd_meta(cls, "name", "") or cls.__name__.lower()),
             description=description,
             epilog=epilog,
             version=version,
@@ -994,32 +564,12 @@ class Command(BaseCommand, ABC):
         description: str = "",
         help_text: str = "",
     ) -> DataclassCommand:
-        r"""Construct an executable `Command` directly from a `@dataclass` class.
-
-        When the command runs, `clio` instantiates `dc_cls` with the parsed CLI arguments
-        and either passes the dataclass instance to `handler(instance)` or invokes `instance()`
-        if the dataclass itself is callable (supporting both sync and `async` callables).
-
-        Args:
-            dc_cls (type[Any]): Target `@dataclass` type defining CLI fields and docstrings.
-            handler (Callable[[Any], Any] | None): Optional sync or `async` callback invoked with the
-                constructed dataclass instance. If omitted, `dc_cls` must implement `__call__`.
-            name (str): Optional override for command name.
-            aliases (Sequence[str]): Optional command aliases.
-            description (str): Optional override for command description.
-            help_text (str): Optional override for short help summary.
-
-        Returns:
-            DataclassCommand: Configured `Command` adapter wrapping `dc_cls`.
-
-        Raises:
-            TypeError: If `dc_cls` is not a dataclass or neither `handler` nor `dc_cls.__call__` is provided.
-        """
+        r"""Construct an executable `Command` directly from a `@dataclass` class (including parameterized `__call__`)."""
         if not isinstance(dc_cls, type) or not dataclasses.is_dataclass(dc_cls):
             raise TypeError(f"Expected a @dataclass type, got {dc_cls!r}")
-        if handler is None and "__call__" not in dc_cls.__dict__:
+        if handler is None and not DocstringParser.has_custom_call(dc_cls):
             raise TypeError(
-                f"Dataclass {dc_cls.__name__!r} must either define '__call__' or be paired with a 'handler' function."
+                f"Dataclass {dc_cls.__name__!r} is not callable; pass a 'handler' function or define '__call__'."
             )
         return DataclassCommand(
             dc_cls=dc_cls,
@@ -1040,26 +590,7 @@ class Command(BaseCommand, ABC):
         description: str = "",
         help_text: str = "",
     ) -> FunctionCommand:
-        r"""Construct an executable `Command` directly from a standalone synchronous or `async` callable.
-
-        Introspects `fn`'s signature, PEP 649 `__annotate__` hints, PEP 695 `type` aliases,
-        `Annotated[T, Arg(...)]` metadata, nested `@dataclass` parameters, and Google/NumPy
-        docstring into a native `ScanPlan` + `CallPlan` command.
-
-        Args:
-            fn (Callable[..., Any]): Target function, coroutine function, or bound method.
-            name (str): Optional override for command name (defaults to `fn.__name__`).
-            aliases (Sequence[str]): Optional command aliases (defaults to `(fn_name.replace('_', '-'),)`
-                when `fn.__name__` contains underscores).
-            description (str): Optional override for command description.
-            help_text (str): Optional override for short help summary.
-
-        Returns:
-            FunctionCommand: Configured `Command` adapter wrapping `fn`.
-
-        Raises:
-            TypeError: If `fn` is not a standalone callable function or method.
-        """
+        r"""Construct an executable `Command` directly from a plain synchronous or `async` callable."""
         return FunctionCommand(
             fn=fn,
             name=name,
@@ -1068,9 +599,30 @@ class Command(BaseCommand, ABC):
             help_text=help_text,
         )
 
+    @classmethod
+    def from_method(
+        cls,
+        owner_cls: type[Any],
+        method_name: str,
+        *,
+        name: str = "",
+        aliases: Sequence[str] = (),
+        description: str = "",
+        help_text: str = "",
+    ) -> BoundMethodCommand:
+        r"""Construct an executable `Command` fusing `owner_cls` constructor fields with unbound `method_name`."""
+        return BoundMethodCommand(
+            owner_cls=owner_cls,
+            method_name=method_name,
+            name=name,
+            aliases=aliases,
+            description=description,
+            help_text=help_text,
+        )
+
 
 class DataclassCommand(Command):
-    r"""Executable `Command` adapter backed by a `@dataclass` specification."""
+    r"""Executable `Command` adapter backed by a `@dataclass` specification (with optional parameterized `__call__`)."""
 
     def __init__(
         self,
@@ -1083,20 +635,40 @@ class DataclassCommand(Command):
         help_text: str = "",
     ) -> None:
         r"""Initialize a `DataclassCommand` from a target `@dataclass` type."""
-        doc_spec = DocstringParser.inspect(dc_cls)
         self._dc_cls = dc_cls
         self._handler = handler
-        self._doc_spec = doc_spec
-        self._scan_plan = ScanPlan.compile(doc_spec.specs)
-        self._field_names = tuple(f.name for f in dataclasses.fields(dc_cls) if f.init)
+        doc_desc, doc_help = DocstringParser.parse_description(dc_cls)
 
-        self.name = str(name or _get_cmd_meta(dc_cls, "name", "") or dc_cls.__name__.lower())
-        self.aliases = list(aliases or _get_cmd_meta(dc_cls, "aliases", ()) or ())
-        self.description = str(description or _get_cmd_meta(dc_cls, "description", "") or doc_spec.description)
+        if handler is None and DocstringParser.has_custom_call(dc_cls):
+            compiled = DocstringParser.compile_callable(
+                dc_cls.__call__,
+                owner=dc_cls,
+                doc_source=dc_cls,
+                self_dc_cls=dc_cls,
+            )
+            assert compiled.self_dc_tree is not None
+            self._specs = compiled.specs
+            self._dc_binding = DataclassBinding.from_tree(compiled.self_dc_tree)
+            self._skip_init_fields = compiled.skip_init_fields
+            has_call_args = bool(compiled.pos_params or compiled.kw_params or compiled.dc_trees or compiled.has_var_kw)
+            self._call_plan: CallPlan | None = (
+                CallPlan.from_compiled(dataclasses.replace(compiled, self_dc_tree=None)) if has_call_args else None
+            )
+        else:
+            dc_specs, dc_tree = DocstringParser.compile_dataclass(dc_cls)
+            self._specs = dc_specs
+            self._dc_binding = DataclassBinding.from_tree(dc_tree)
+            self._skip_init_fields = frozenset()
+            self._call_plan = None
+
+        self._scan_plan = ScanPlan.compile(self._specs)
+        self.name = str(name or CommandSpec.get_cmd_meta(dc_cls, "name", "") or dc_cls.__name__.lower())
+        self.aliases = list(aliases or CommandSpec.get_cmd_meta(dc_cls, "aliases", ()) or ())
+        self.description = str(description or CommandSpec.get_cmd_meta(dc_cls, "description", "") or doc_desc)
         self.help_text = str(
             help_text
-            or _get_cmd_meta(dc_cls, "help_text", "")
-            or doc_spec.help_text
+            or CommandSpec.get_cmd_meta(dc_cls, "help_text", "")
+            or doc_help
             or (self.description.strip().split("\n", 1)[0] if self.description else "")
         )
         super().__init__()
@@ -1109,26 +681,52 @@ class DataclassCommand(Command):
     @override
     def get_parameter_specs(self) -> tuple[ParameterSpec, ...]:
         r"""Return the introspected `ParameterSpec` items from the wrapped `@dataclass`."""
-        return self._doc_spec.specs
+        return self._specs
 
     @override
-    def resolve_arguments(self, values: Mapping[str, Any]) -> dict[str, Any]:
-        r"""Return the bound `@dataclass` field values from `values`."""
-        return {fname: values[fname] for fname in self._field_names if fname in values}
+    def validate_scanned_values(
+        self,
+        values: Mapping[str, Any],
+        provided: frozenset[str] | None = None,
+    ) -> list[str]:
+        r"""Return missing conditional required flags across dataclass fields and `__call__` bindings."""
+        missing = self._dc_binding.missing_required_flags(provided, values, skip_fields=self._skip_init_fields)
+        if self._call_plan is not None:
+            missing.extend(self._call_plan.missing_required_flags(values, provided))
+        return missing
 
     @override
-    def _invoke_values(self, values: Mapping[str, Any]) -> Any:
+    def resolve_arguments(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        r"""Return the bound `@dataclass` field and `__call__` values from `values`."""
+        resolved = self._dc_binding.resolve_fields(values, provided=provided, skip_fields=self._skip_init_fields)
+        if self._call_plan is not None:
+            resolved.update(self._call_plan.resolve_arguments(values, provided=provided))
+        return resolved
+
+    @override
+    def _invoke_values(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+    ) -> Any:
         r"""Instantiate the `@dataclass` from parsed values and execute its handler or `__call__`."""
-        return self(**values)
+        instance = self._dc_binding.hydrate(values, provided=provided, skip_fields=self._skip_init_fields)
+        if self._handler is not None:
+            return self._handler(instance)
+        if self._call_plan is not None:
+            return self._call_plan.invoke_callable(instance.__call__, values, provided=provided)
+        return instance()
 
     @override
     def __call__(self, **values: Any) -> Any:
-        r"""Instantiate the `@dataclass` from keyword values and execute its handler."""
-        dc_kwargs = {fname: values[fname] for fname in self._field_names if fname in values}
-        instance = self._dc_cls(**dc_kwargs)
-        if self._handler is not None:
-            return self._handler(instance)
-        return instance()
+        r"""Instantiate the `@dataclass` from keyword values and execute its handler or `__call__`."""
+        return self._invoke_values(values)
 
 
 class FunctionCommand(Command):
@@ -1157,20 +755,21 @@ class FunctionCommand(Command):
             if inspect.ismethod(fn) and isinstance(fn.__self__, type)
             else (type(fn.__self__) if inspect.ismethod(fn) else unwrapped)
         )
-        doc_spec = DocstringParser.inspect(fn)
+        compiled = DocstringParser.compile_callable(fn, owner=owner)
+        doc_desc, doc_help = DocstringParser.parse_description(fn)
         self._fn = fn
-        self._doc_spec = doc_spec
-        self._scan_plan = ScanPlan.compile(doc_spec.specs)
-        self._call_plan = CallPlan.compile_callable(fn, owner=owner)
+        self._specs = compiled.specs
+        self._scan_plan = ScanPlan.compile(self._specs)
+        self._call_plan = CallPlan.from_compiled(compiled)
 
         default_aliases: tuple[str, ...] = (
             (raw_name.replace("_", "-"),) if not name and not aliases and "_" in raw_name else ()
         )
         self.name = str(name or raw_name)
         self.aliases = list(aliases or default_aliases)
-        self.description = str(description or doc_spec.description)
+        self.description = str(description or doc_desc)
         self.help_text = str(
-            help_text or doc_spec.help_text or (self.description.strip().split("\n", 1)[0] if self.description else "")
+            help_text or doc_help or (self.description.strip().split("\n", 1)[0] if self.description else "")
         )
         super().__init__()
 
@@ -1182,19 +781,148 @@ class FunctionCommand(Command):
     @override
     def get_parameter_specs(self) -> tuple[ParameterSpec, ...]:
         r"""Return the introspected `ParameterSpec` items from the wrapped callable."""
-        return self._doc_spec.specs
+        return self._specs
 
     @override
-    def resolve_arguments(self, values: Mapping[str, Any]) -> dict[str, Any]:
+    def validate_scanned_values(
+        self,
+        values: Mapping[str, Any],
+        provided: frozenset[str] | None = None,
+    ) -> list[str]:
+        r"""Return missing conditional required flags across parameter `@dataclass` bindings."""
+        return self._call_plan.missing_required_flags(values, provided)
+
+    @override
+    def resolve_arguments(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
         r"""Return resolved parameter and nested `@dataclass` bindings from `values`."""
-        return self._call_plan.resolve_arguments(values)
+        return self._call_plan.resolve_arguments(values, provided=provided)
 
     @override
-    def _invoke_values(self, values: Mapping[str, Any]) -> Any:
+    def _invoke_values(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+    ) -> Any:
         r"""Dispatch parsed CLI values to the wrapped callable via the pre-compiled `CallPlan`."""
-        return self._call_plan.invoke_callable(self._fn, values)
+        return self._call_plan.invoke_callable(self._fn, values, provided=provided)
 
     @override
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         r"""Forward direct Python calls to the wrapped callable."""
         return self._fn(*args, **kwargs)
+
+
+class BoundMethodCommand(Command):
+    r"""Executable `Command` adapter fusing a class constructor (`@dataclass` or `__init__`) with an instance method."""
+
+    def __init__(
+        self,
+        owner_cls: type[Any],
+        method_name: str,
+        *,
+        name: str = "",
+        aliases: Sequence[str] = (),
+        description: str = "",
+        help_text: str = "",
+    ) -> None:
+        r"""Initialize a `BoundMethodCommand` for `owner_cls.<method_name>`."""
+        raw_method = getattr(owner_cls, method_name)
+        self._owner_cls = owner_cls
+        self._method_name = method_name
+
+        method_compiled, init_compiled = DocstringParser.compile_bound_method(owner_cls, raw_method)
+        self._specs = method_compiled.specs
+        self._scan_plan = ScanPlan.compile(self._specs)
+        self._dc_binding: DataclassBinding | None = (
+            DataclassBinding.from_tree(method_compiled.self_dc_tree)
+            if method_compiled.self_dc_tree is not None
+            else None
+        )
+        self._skip_init_fields = method_compiled.skip_init_fields
+        self._init_plan: CallPlan | None = CallPlan.from_compiled(init_compiled) if init_compiled is not None else None
+        self._method_plan = CallPlan.from_compiled(dataclasses.replace(method_compiled, self_dc_tree=None))
+
+        m_desc, m_help = DocstringParser.parse_description(raw_method)
+        c_desc, c_help = DocstringParser.parse_description(owner_cls)
+        default_aliases: tuple[str, ...] = (
+            (method_name.replace("_", "-"),) if not name and not aliases and "_" in method_name else ()
+        )
+        self.name = str(name or method_name)
+        self.aliases = list(aliases or default_aliases)
+        self.description = str(description or m_desc or c_desc)
+        self.help_text = str(
+            help_text or m_help or c_help or (self.description.strip().split("\n", 1)[0] if self.description else "")
+        )
+        super().__init__()
+
+    @override
+    def get_scan_plan(self) -> ScanPlan:
+        r"""Return the compiled `ScanPlan` fusing constructor and method parameters."""
+        return self._scan_plan
+
+    @override
+    def get_parameter_specs(self) -> tuple[ParameterSpec, ...]:
+        r"""Return fused constructor and method `ParameterSpec` items."""
+        return self._specs
+
+    @override
+    def validate_scanned_values(
+        self,
+        values: Mapping[str, Any],
+        provided: frozenset[str] | None = None,
+    ) -> list[str]:
+        r"""Return missing conditional required flags across constructor and method bindings."""
+        missing: list[str] = []
+        if self._dc_binding is not None:
+            missing.extend(
+                self._dc_binding.missing_required_flags(provided, values, skip_fields=self._skip_init_fields)
+            )
+        elif self._init_plan is not None:
+            missing.extend(self._init_plan.missing_required_flags(values, provided))
+        missing.extend(self._method_plan.missing_required_flags(values, provided))
+        return missing
+
+    @override
+    def resolve_arguments(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
+        r"""Return resolved constructor and method argument bindings."""
+        resolved: dict[str, Any] = {}
+        if self._dc_binding is not None:
+            resolved.update(
+                self._dc_binding.resolve_fields(values, provided=provided, skip_fields=self._skip_init_fields)
+            )
+        elif self._init_plan is not None:
+            resolved.update(self._init_plan.resolve_arguments(values, provided=provided))
+        resolved.update(self._method_plan.resolve_arguments(values, provided=provided))
+        return resolved
+
+    @override
+    def _invoke_values(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+    ) -> Any:
+        r"""Instantiate `self._owner_cls` and invoke `self._method_name` with bound arguments."""
+        if self._dc_binding is not None:
+            owner_inst = self._dc_binding.hydrate(values, provided=provided, skip_fields=self._skip_init_fields)
+        elif self._init_plan is not None:
+            owner_inst = self._init_plan.invoke_callable(self._owner_cls, values, provided=provided)
+        else:
+            owner_inst = self._owner_cls()
+        return self._method_plan.invoke_callable(getattr(owner_inst, self._method_name), values, provided=provided)
+
+    @override
+    def __call__(self, **values: Any) -> Any:
+        r"""Instantiate `self._owner_cls` and execute `self._method_name`."""
+        return self._invoke_values(values)

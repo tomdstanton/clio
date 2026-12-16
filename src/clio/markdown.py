@@ -1,29 +1,30 @@
+r"""Zero-dependency GitHub-Flavored Markdown (GFM) and Agent `SKILL.md` document builder (`MarkdownWriter`)."""
+
 import enum
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
+from clio.arg import ParameterSpec
 from clio.color import Colors
-from clio.docstr import ParameterSpec
 
 type TableAlign = Literal["left", "center", "right"]
-
-_ALIGN_SPEC: Mapping[TableAlign, str] = {
-    "left": ":---",
-    "center": ":---:",
-    "right": "---:",
-}
-
-_AGENT_GLOBAL_SPECS: tuple[tuple[str, str], ...] = (
-    ("--json", "Emit structured JSON execution envelope"),
-    ("--dry-run", "Validate arguments and inspect resolved CallPlan without executing"),
-    ("--schema", "Print JSON Schema specification and exit"),
-    ("--help-md", "Print Markdown reference documentation and exit"),
-    ("--skill", "Print Agent SKILL.md specification and exit"),
-)
 
 
 class MarkdownWriter:
     r"""Slotted, zero-dependency GitHub-Flavored Markdown (GFM) and `SKILL.md` document builder."""
+
+    _ALIGN_SPEC: ClassVar[Mapping[TableAlign, str]] = {
+        "left": ":---",
+        "center": ":---:",
+        "right": "---:",
+    }
+    _AGENT_GLOBAL_SPECS: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("--json", "Emit structured JSON execution envelope"),
+        ("--dry-run", "Validate arguments and inspect resolved CallPlan without executing"),
+        ("--schema", "Print JSON Schema specification and exit"),
+        ("--help-md", "Print Markdown reference documentation and exit"),
+        ("--skill", "Print Agent SKILL.md specification and exit"),
+    )
 
     __slots__ = ("_blocks",)
 
@@ -77,13 +78,13 @@ class MarkdownWriter:
         flags = ", ".join(f"`{f}`" for f in flag_list)
         return (flags, cls.spec_type(opt), cls.spec_default(opt), cls.spec_description(opt))
 
-    @staticmethod
+    @classmethod
     def global_option_rows(
+        cls,
         *,
         shadowed: Mapping[str, Any] | None = None,
         version: str | None = None,
         enable_agent_flags: bool = False,
-        allow_mcp: bool = False,
     ) -> list[tuple[str, str, str, str]]:
         r"""Build non-shadowed built-in option table rows (`-h`, `-V`, `-v`, and optional agent flags)."""
         skip = shadowed or {}
@@ -95,13 +96,9 @@ class MarkdownWriter:
         if version is not None and "-v" not in skip and "--version" not in skip:
             rows.append(("`-v`, `--version`", "`str`", "`None`", "Show program's version number and exit"))
         if enable_agent_flags:
-            for flag, desc in _AGENT_GLOBAL_SPECS:
+            for flag, desc in cls._AGENT_GLOBAL_SPECS:
                 if flag not in skip:
                     rows.append((f"`{flag}`", "`bool`", "`False`", desc))
-            if allow_mcp and "--mcp" not in skip:
-                rows.append(
-                    ("`--mcp`", "`bool`", "`False`", "Start stdio Model Context Protocol (MCP) JSON-RPC server")
-                )
         return rows
 
     def frontmatter(self, fields: Mapping[str, str]) -> Self:
@@ -177,7 +174,7 @@ class MarkdownWriter:
             return self
         aligns = alignments or ("left",) * len(headers)
         header_line = f"| {' | '.join(headers)} |"
-        sep_line = f"| {' | '.join(_ALIGN_SPEC[a] for a in aligns)} |"
+        sep_line = f"| {' | '.join(self._ALIGN_SPEC[a] for a in aligns)} |"
         lines = [header_line, sep_line]
         for row in rows:
             cells = (self.escape_cell(c) for c in row) if escape_cells else row
@@ -239,13 +236,15 @@ class MarkdownWriter:
         *,
         col_label: str = "Command",
         title: str = "Commands",
+        anchor_prefix: str | None = None,
     ) -> Self:
         r"""Append a 3-column CLI subcommands summary table from `(name, aliases, summary)` tuples."""
         if not commands:
             return self
+        prefix_slug = anchor_prefix.lower().replace(" ", "-") if anchor_prefix else ""
         rows = [
             (
-                f"`{name}`",
+                f"[`{name}`](#{prefix_slug}-{name.lower().replace(' ', '-')})" if prefix_slug else f"`{name}`",
                 ", ".join(f"`{a}`" for a in aliases) if aliases else "—",
                 self.escape_cell(summary),
             )
@@ -269,6 +268,51 @@ class MarkdownWriter:
             .heading(section_title, level=2)
             .bullets(tips)
         )
+
+    @classmethod
+    def render_command_docs(
+        cls,
+        *,
+        heading: str,
+        level: int,
+        description: str,
+        usage: str,
+        positionals: Sequence[ParameterSpec],
+        options: Sequence[ParameterSpec],
+        subcommands: Sequence[tuple[str, Sequence[str], str]],
+        child_blocks: Sequence[str],
+        extra_option_rows: Sequence[Sequence[str]] = (),
+        epilog: str | None = None,
+        subcommands_title: str = "Subcommands",
+        subcommands_col: str = "Subcommand",
+    ) -> str:
+        r"""Render complete GFM reference documentation for a `Command` or root `Cli`."""
+        writer = (
+            cls()
+            .heading(heading, level=level)
+            .paragraph(description)
+            .code_block(usage, lang="text")
+            .parameter_sections(positionals, options, extra_option_rows=extra_option_rows)
+            .command_table(subcommands, col_label=subcommands_col, title=subcommands_title)
+        )
+        for child_md in child_blocks:
+            writer.raw(child_md)
+        if epilog:
+            writer.paragraph(epilog)
+        return writer.render()
+
+    @classmethod
+    def render_skill_docs(
+        cls,
+        *,
+        prog: str,
+        description: str,
+        section_title: str,
+        tips: Sequence[str],
+        reference_md: str,
+    ) -> str:
+        r"""Render a complete Agent `SKILL.md` specification document."""
+        return cls().skill_header(prog, description, section_title=section_title, tips=tips).raw(reference_md).render()
 
     def render(self) -> str:
         r"""Join all buffered Markdown blocks with blank-line separators."""

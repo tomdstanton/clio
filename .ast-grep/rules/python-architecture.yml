@@ -1,0 +1,63 @@
+id: no-floating-python-def
+language: Python
+severity: error
+message: "Floating module-level `def` is forbidden in `src/clio/`; encapsulate all functions and methods inside a class."
+files:
+  - src/clio/**/*.py
+ignores:
+  - src/clio/_version.py
+rule:
+  kind: function_definition
+  not:
+    inside:
+      kind: class_definition
+      stopBy: end
+---
+id: no-module-level-global
+language: Python
+severity: error
+message: "Module-level variable assignment is forbidden in `src/clio/`; store constants and lookup tables as `ClassVar` attributes on their owning class."
+files:
+  - src/clio/**/*.py
+ignores:
+  - src/clio/_version.py
+rule:
+  kind: assignment
+  has:
+    field: left
+    kind: identifier
+  not:
+    inside:
+      any:
+        - kind: class_definition
+        - kind: function_definition
+        - kind: for_statement
+      stopBy: end
+---
+id: no-function-local-import
+language: Python
+severity: error
+message: "Function-local `import` statements are forbidden in `src/clio/`; maintain a strict top-level DAG."
+files:
+  - src/clio/**/*.py
+ignores:
+  - src/clio/_version.py
+rule:
+  any:
+    - kind: import_statement
+    - kind: import_from_statement
+  inside:
+    kind: function_definition
+    stopBy: end
+---
+id: no-type-checking-block
+language: Python
+severity: error
+message: "`if TYPE_CHECKING:` blocks are forbidden in `src/clio/`; resolve module cycles via a clean DAG."
+files:
+  - src/clio/**/*.py
+rule:
+  kind: if_statement
+  has:
+    field: condition
+    regex: TYPE_CHECKING

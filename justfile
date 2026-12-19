@@ -34,7 +34,7 @@ docs-serve:
 test *ARGS:
     .venv/bin/python -m pytest {{ARGS}}
 
-# Run pytest-benchmark regression gate (`--save` refreshes baseline, `--update` refreshes `docs/benchmarks.md`)
+# Run pytest-benchmark regression gate (`--save` refreshes baseline, `--update` refreshes `docs/assets/benchmarks/`)
 bench *ARGS:
     .venv/bin/python benchmarks/bench_clio.py {{ARGS}}
 

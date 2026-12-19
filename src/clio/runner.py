@@ -1,4 +1,4 @@
-r"""Zero-edit target runner (`TargetSpec`, `Runner`) for executing Python functions, classes, and modules."""
+r"""Zero-edit command runner (`TargetSpec`, `Runner`) for executing existing Python files, modules, classes, and functions directly from the terminal."""
 
 import dataclasses
 import importlib
@@ -24,12 +24,21 @@ from clio.parser import CliError, ParseError, ScanPlan
 
 @dataclass(frozen=True, slots=True)
 class TargetSpec:
-    r"""Immutable parsed representation of a `clio` runner target specifier.
+    r"""Parsed representation of a `clio` command-line target such as `script.py:my_fn` or `pkg.mod:Cls.run`.
 
     Attributes:
-        module_or_path (str): File path (`path/to/script.py`) or dotted module path (`pkg.mod`).
-        symbol (str | None): Optional attribute or dotted symbol path after `:` (`my_fn`, `Cls.run`).
-        is_file (bool): Whether `module_or_path` refers to a filesystem `.py` script rather than an import path.
+        module_or_path (str): Python file path (`path/to/script.py`) or dotted import path (`pkg.mod`).
+        symbol (str | None): Optional function, class, or `Class.method` path after `:`.
+        is_file (bool): `True` when `module_or_path` points to a file on disk rather than an importable module name.
+
+    Examples:
+        ```python
+        from clio.runner import TargetSpec
+
+        spec = TargetSpec.parse("tools/build.py:compile_assets")
+        assert spec.is_file is True
+        assert spec.symbol == "compile_assets"
+        ```
     """
 
     module_or_path: str
@@ -38,7 +47,19 @@ class TargetSpec:
 
     @classmethod
     def parse(cls, raw: str) -> Self:
-        r"""Parse a target specifier string (`path/to/script.py[:symbol]` or `pkg.mod[:symbol]`)."""
+        r"""Parse a target specifier string into a [`TargetSpec`][clio.runner.TargetSpec].
+
+        Preserves Windows drive letters (such as `C:\repo\script.py:fn`) when splitting on `:`.
+
+        Args:
+            raw (str): Target specifier (`path/to/script.py[:symbol]` or `pkg.mod[:symbol]`).
+
+        Returns:
+            Self: Parsed `TargetSpec` instance.
+
+        Raises:
+            CliError: If the target string, module/path part, or symbol part after `:` is empty.
+        """
         cleaned = raw.strip()
         if not cleaned:
             raise CliError("Target specification cannot be empty.", exit_code=2)
@@ -70,7 +91,21 @@ class TargetSpec:
 
 @final
 class Runner:
-    r"""Static namespace implementing `python -m clio` / `clio` zero-edit target discovery and execution."""
+    r"""Static namespace powering the `clio` and `python -m clio` zero-edit command runner.
+
+    Loads an existing Python script or importable module without running its
+    `if __name__ == "__main__":` block, wraps any targeted function, `@dataclass`, class
+    method, or public module symbols as a [`Cli`][clio.cli.Cli], and executes it with
+    `--help`, `--json`, `--dry-run`, `--schema`, `--help-md`, and `--skill` enabled.
+
+    Examples:
+        ```python
+        from clio.runner import Runner
+
+        cli = Runner.build_cli("my_pkg.tools:summarize")
+        result = Runner.run("my_pkg.tools:summarize", ["--limit", "5"])
+        ```
+    """
 
     _EPILOG: ClassVar[str] = (
         "Examples:\n"
@@ -108,7 +143,20 @@ class Runner:
 
     @staticmethod
     def load_module(spec: TargetSpec) -> types.ModuleType:
-        r"""Load and return the Python module described by `spec` without executing `if __name__ == "__main__":`."""
+        r"""Import or load the Python module identified by `spec` without running `__main__` blocks.
+
+        Automatically resolves enclosing packages when `spec` points to a `.py` file inside a
+        package directory so relative imports continue to work.
+
+        Args:
+            spec (TargetSpec): Parsed file or module target specifier.
+
+        Returns:
+            types.ModuleType: Loaded Python module object.
+
+        Raises:
+            CliError: If the file does not exist or importing/loading raises an error.
+        """
         if spec.is_file:
             file_path = Path(spec.module_or_path)
             if file_path.is_dir() and (file_path / "__init__.py").is_file():
@@ -204,7 +252,17 @@ class Runner:
 
     @classmethod
     def discover_targets(cls, module: types.ModuleType) -> list[CommandTarget]:
-        r"""Discover public functions, `BaseCommand`s, callable `@dataclass`es, and static namespaces in `module`."""
+        r"""Find runnable public functions, commands, callable `@dataclass`es, and namespaces in `module`.
+
+        Ignores imported symbols from other modules, private `_`-prefixed names, abstract
+        classes, and child classes already nested inside another command's `subcommands`.
+
+        Args:
+            module (types.ModuleType): Loaded Python module to scan.
+
+        Returns:
+            list[CommandTarget]: Discovered top-level command targets in definition order.
+        """
         mod_name = module.__name__
         nested_children: set[type[Any]] = set()
         for attr_name, obj in module.__dict__.items():
@@ -277,7 +335,24 @@ class Runner:
         enable_agent_flags: bool = True,
         agent_mode: bool | None = None,
     ) -> Cli:
-        r"""Resolve a file or module target specifier into an executable, agent-ready [`Cli`][clio.cli.Cli]."""
+        r"""Load `target` and build a ready-to-run [`Cli`][clio.cli.Cli] application for it.
+
+        Supports functions, `async` functions, `@dataclass`es, `Class.method` targets,
+        static namespace classes, existing `Cli` instances, and whole modules.
+
+        Args:
+            target (str | TargetSpec): Target string (`script.py[:symbol]` or `pkg.mod[:symbol]`) or `TargetSpec`.
+            prog (str | None): Override the displayed program name.
+            enable_agent_flags (bool): Enable `--json`, `--dry-run`, `--schema`, `--help-md`, and `--skill`.
+            agent_mode (bool | None): Override `CLIO_AGENT` compact output mode detection.
+
+        Returns:
+            Cli: Configured CLI application wrapping the resolved target.
+
+        Raises:
+            CliError: If the file/module cannot be loaded or the symbol cannot be turned into a command.
+            ParseError: If a requested `:symbol` name does not exist on the target module or class.
+        """
         spec = TargetSpec.parse(target) if isinstance(target, str) else target
         module = cls.load_module(spec)
 
@@ -460,7 +535,18 @@ class Runner:
         enable_agent_flags: bool = True,
         agent_mode: bool | None = None,
     ) -> Any:
-        r"""Build and synchronously execute a `Cli` for `target` with `args`."""
+        r"""Build a [`Cli`][clio.cli.Cli] for `target` and run it synchronously with `args`.
+
+        Args:
+            target (str | TargetSpec): Target string (`script.py[:symbol]` or `pkg.mod[:symbol]`) or `TargetSpec`.
+            args (Sequence[str] | None): CLI arguments to pass to the target command (defaults to `[]`).
+            prog (str | None): Override the displayed program name.
+            enable_agent_flags (bool): Enable `--json`, `--dry-run`, `--schema`, `--help-md`, and `--skill`.
+            agent_mode (bool | None): Override `CLIO_AGENT` compact output mode detection.
+
+        Returns:
+            Any: Return value produced by executing the target command.
+        """
         cli = cls.build_cli(
             target,
             prog=prog,
@@ -479,7 +565,18 @@ class Runner:
         enable_agent_flags: bool = True,
         agent_mode: bool | None = None,
     ) -> Any:
-        r"""Build and asynchronously execute a `Cli` for `target` on an active event loop."""
+        r"""Build a [`Cli`][clio.cli.Cli] for `target` and await it on the running event loop.
+
+        Args:
+            target (str | TargetSpec): Target string (`script.py[:symbol]` or `pkg.mod[:symbol]`) or `TargetSpec`.
+            args (Sequence[str] | None): CLI arguments to pass to the target command (defaults to `[]`).
+            prog (str | None): Override the displayed program name.
+            enable_agent_flags (bool): Enable `--json`, `--dry-run`, `--schema`, `--help-md`, and `--skill`.
+            agent_mode (bool | None): Override `CLIO_AGENT` compact output mode detection.
+
+        Returns:
+            Any: Return value produced by awaiting the target command.
+        """
         cli = cls.build_cli(
             target,
             prog=prog,
@@ -490,7 +587,14 @@ class Runner:
 
     @classmethod
     def format_help(cls, formatter: HelpFormatter = HelpFormatter.DEFAULT) -> str:
-        r"""Render ANSI help documentation for the `python -m clio` / `clio` target runner."""
+        r"""Render the top-level `--help` screen for the `clio` target runner itself.
+
+        Args:
+            formatter (HelpFormatter): Help formatter used to lay out the output.
+
+        Returns:
+            str: Formatted help screen ending with a newline.
+        """
         return formatter.format_help(
             "clio",
             description="Zero-edit agent-native CLI target runner for Python functions, classes, and modules.",
@@ -557,7 +661,22 @@ class Runner:
 
     @classmethod
     def main(cls, argv: Sequence[str] | None = None) -> None:
-        r"""Entrypoint for `python -m clio`, `uv run -m clio`, and the `clio` console script."""
+        r"""Run the `clio` console script (`clio <target> [args...]`) and print any returned value.
+
+        Dictionaries and lists are printed as UTF-8 JSON; other non-`None` return values are
+        formatted as plain text (unless `--json` already printed a structured envelope).
+
+        Args:
+            argv (Sequence[str] | None): Command-line arguments excluding the program name.
+                Defaults to `sys.argv[1:]`.
+
+        Examples:
+            ```python
+            from clio.runner import Runner
+
+            Runner.main(["path/to/script.py:my_fn", "--dry-run", "--json"])
+            ```
+        """
         tokens = list(sys.argv[1:] if argv is None else argv)
         if not tokens:
             StreamIO.write(cls.format_help(), end=b"")

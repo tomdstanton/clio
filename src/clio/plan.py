@@ -1,4 +1,4 @@
-r"""Immutable pre-compiled command dispatch specifications (`DataclassBinding`, `CallPlan`, `CommandSpec`)."""
+r"""Pre-compiled argument binding and command execution plans (`DataclassBinding`, `CallPlan`, `CommandSpec`)."""
 
 import dataclasses
 import types
@@ -12,18 +12,37 @@ from clio.parser import ScanPlan
 
 @dataclass(frozen=True, slots=True)
 class DataclassBinding:
-    r"""Immutable recursive descriptor for hydrating a `@dataclass` parameter or command from parsed CLI flags.
+    r"""Reusable plan for building a `@dataclass` (and any nested `@dataclass` fields) from parsed CLI flags.
 
     Attributes:
-        param_name (str): Parameter or field name on the target callable or parent `@dataclass` (`""` for root).
-        dc_cls (type[Any]): Target `@dataclass` type to instantiate.
-        field_map (tuple[tuple[str, str], ...]): Pairs of `(dc_field_name, cli_spec_name)` for direct fields.
-        nested (tuple[DataclassBinding, ...]): Recursive child bindings for nested flattenable `@dataclass` fields.
-        required_fields (tuple[tuple[str, str], ...]): Pairs of `(dc_field_name, cli_flag_label)` for originally
-            required fields (enforced when an `optional_none` dataclass is activated).
-        optional_none (bool): Whether this dataclass accepts `None` and defaults to `None` (lazy hydration).
-        is_positional_only (bool): Whether the parameter is positional-only in the target callable.
-        default_instance (Any): Optional default `@dataclass` instance preserved via `dataclasses.replace()`.
+        param_name (str): Parameter or field name on the target callable or parent dataclass (`""` for the root class).
+        dc_cls (type[Any]): Target `@dataclass` class to instantiate.
+        field_map (tuple[tuple[str, str], ...]): Pairs of `(dataclass_field, cli_param_name)` for direct fields.
+        nested (tuple[DataclassBinding, ...]): Child bindings for nested `@dataclass` fields.
+        required_fields (tuple[tuple[str, str], ...]): Pairs of `(dataclass_field, cli_flag)` for required fields
+            checked whenever an optional `Dataclass | None` group becomes active.
+        optional_none (bool): Whether the parameter defaults to `None` and is only built if at least one of its
+            flags is supplied.
+        is_positional_only (bool): Whether this dataclass is passed as a positional-only argument.
+        default_instance (Any): Default dataclass instance updated via `dataclasses.replace()` when provided.
+
+    Examples:
+        ```python
+        from dataclasses import dataclass
+        from clio.docstr import DocstringParser
+        from clio.plan import DataclassBinding
+
+
+        @dataclass
+        class Endpoint:
+            host: str
+            port: int = 8080
+
+
+        _, tree = DocstringParser.compile_dataclass(Endpoint)
+        binding = DataclassBinding.from_tree(tree)
+        assert binding.hydrate({"host": "localhost", "port": 9000}) == Endpoint("localhost", 9000)
+        ```
     """
 
     param_name: str
@@ -37,7 +56,14 @@ class DataclassBinding:
 
     @classmethod
     def from_tree(cls, tree: DataclassTree) -> Self:
-        r"""Build a recursive `DataclassBinding` from a compiled [`DataclassTree`][clio.docstr.DataclassTree]."""
+        r"""Build a recursive `DataclassBinding` from a compiled [`DataclassTree`][clio.docstr.DataclassTree].
+
+        Args:
+            tree (DataclassTree): Unpacked dataclass blueprint produced by [`DocstringParser`][clio.docstr.DocstringParser].
+
+        Returns:
+            Self: Runtime binding ready to validate and construct `tree.dc_cls`.
+        """
         return cls(
             param_name=tree.param_name,
             dc_cls=tree.dc_cls,
@@ -50,14 +76,26 @@ class DataclassBinding:
         )
 
     def consumed_cli_names(self) -> frozenset[str]:
-        r"""Return all CLI parameter names consumed by this dataclass and any nested child dataclasses."""
+        r"""Return every CLI parameter name owned by this dataclass and its nested dataclasses.
+
+        Returns:
+            frozenset[str]: All CLI parameter names consumed by this subtree.
+        """
         names = {cli_name for _, cli_name in self.field_map}
         for child in self.nested:
             names.update(child.consumed_cli_names())
         return frozenset(names)
 
     def is_activated(self, provided: frozenset[str] | None, values: Mapping[str, Any]) -> bool:
-        r"""Return `True` when at least one CLI flag or env value in this dataclass subtree was provided."""
+        r"""Check whether any CLI flag or environment variable in this dataclass subtree was supplied.
+
+        Args:
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            values (Mapping[str, Any]): Parsed parameter values keyed by CLI parameter name.
+
+        Returns:
+            bool: `True` if at least one field in this dataclass or a nested child was supplied.
+        """
         if provided is not None:
             if any(cli_name in provided for _, cli_name in self.field_map):
                 return True
@@ -71,7 +109,15 @@ class DataclassBinding:
         provided: frozenset[str] | None,
         values: Mapping[str, Any],
     ) -> set[str]:
-        r"""Return CLI parameter names belonging to unactivated `optional_none` subtrees."""
+        r"""Return CLI parameter names belonging to unused optional (`| None`) dataclass subtrees.
+
+        Args:
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            values (Mapping[str, Any]): Parsed parameter values keyed by CLI parameter name.
+
+        Returns:
+            set[str]: CLI parameter names whose owning optional dataclass remained `None`.
+        """
         if self.optional_none and not self.is_activated(provided, values):
             return set(self.consumed_cli_names())
         inactive: set[str] = set()
@@ -86,7 +132,17 @@ class DataclassBinding:
         *,
         skip_fields: frozenset[str] = frozenset(),
     ) -> list[str]:
-        r"""Return missing required CLI flag labels for active (including lazily activated) `@dataclass` nodes."""
+        r"""Find any missing required CLI flags inside active (including newly activated optional) dataclasses.
+
+        Args:
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            values (Mapping[str, Any]): Parsed parameter values keyed by CLI parameter name.
+            skip_fields (frozenset[str]): Field names to skip (for example defaulted constructor fields
+                overridden by a method parameter).
+
+        Returns:
+            list[str]: Missing CLI flag labels (empty when all required fields are present).
+        """
         if self.optional_none and not self.is_activated(provided, values):
             return []
         cli_by_field = dict(self.field_map)
@@ -114,7 +170,16 @@ class DataclassBinding:
         provided: frozenset[str] | None = None,
         skip_fields: frozenset[str] = frozenset(),
     ) -> dict[str, Any]:
-        r"""Resolve hydrated direct and nested field keyword arguments for `self.dc_cls`."""
+        r"""Collect direct and nested keyword arguments needed to construct `self.dc_cls`.
+
+        Args:
+            values (Mapping[str, Any]): Parsed CLI parameter values.
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            skip_fields (frozenset[str]): Field names to exclude from the returned mapping.
+
+        Returns:
+            dict[str, Any]: Keyword arguments keyed by `self.dc_cls` field names.
+        """
         dc_kwargs: dict[str, Any] = {}
         for dc_field, cli_name in self.field_map:
             if dc_field not in skip_fields and cli_name in values:
@@ -131,7 +196,19 @@ class DataclassBinding:
         provided: frozenset[str] | None = None,
         skip_fields: frozenset[str] = frozenset(),
     ) -> Any:
-        r"""Instantiate or update `self.dc_cls` from parsed CLI values (or return `None` if inactive optional)."""
+        r"""Construct (or update) an instance of `self.dc_cls` from parsed CLI values.
+
+        Returns `None` when `optional_none` is `True` and none of this dataclass's flags were
+        provided. If `default_instance` is set, returns a copy updated via `dataclasses.replace()`.
+
+        Args:
+            values (Mapping[str, Any]): Parsed CLI parameter values.
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            skip_fields (frozenset[str]): Field names to omit from construction.
+
+        Returns:
+            Any: Constructed `self.dc_cls` instance, or `None` if this optional dataclass was inactive.
+        """
         if self.optional_none and not self.is_activated(provided, values):
             return None
         dc_kwargs = self.resolve_fields(values, provided=provided, skip_fields=skip_fields)
@@ -142,23 +219,36 @@ class DataclassBinding:
 
 @dataclass(frozen=True, slots=True)
 class CallPlan:
-    r"""Immutable, pre-compiled execution dispatch plan for synchronous and `async` callables.
+    r"""Pre-built call plan that maps parsed CLI values to a function or command without re-inspecting signatures.
 
-    Eliminates runtime `inspect.signature`, `annotationlib`, and `Namespace` overhead
-    when invoking synchronous or asynchronous commands.
+    Built once when a command is compiled, then reused on every invocation to bind positional
+    arguments, keyword arguments, nested `@dataclass` parameters, and `**kwargs`.
 
     Attributes:
-        has_custom_call (bool): Whether `__call__` was overridden on the command class.
+        has_custom_call (bool): Whether the command class defines its own `__call__` method.
         is_async (bool): Whether the target callable is an `async def` coroutine function.
         pos_params (tuple[str, ...]): Positional-only parameter names in declaration order.
-        kw_params (tuple[str, ...]): Keyword-capable parameter names.
-        dc_bindings (tuple[DataclassBinding, ...]): Parameter-level `@dataclass` bindings.
-        self_dc_binding (DataclassBinding | None): Root `@dataclass` binding when a `Command` is a `@dataclass`.
-        init_only_names (frozenset[str]): Parameter names consumed exclusively by `self` hydration.
+        kw_params (tuple[str, ...]): Regular positional-or-keyword and keyword-only parameter names.
+        dc_bindings (tuple[DataclassBinding, ...]): Bindings for `@dataclass` parameters.
+        self_dc_binding (DataclassBinding | None): Root dataclass binding when a `Command` is also a `@dataclass`.
+        init_only_names (frozenset[str]): CLI names consumed only when populating `self`.
         skip_init_fields (frozenset[str]): Defaulted `self` fields overridden by required `__call__` parameters.
-        has_var_kw (bool): Whether the target callable accepts `**kwargs`.
-        consumed_names (frozenset[str]): Parameter names explicitly bound by parameters or dataclass fields.
-        simple_kw_names (tuple[str, ...]): Fast-path parameter names when only standard keyword parameters are used.
+        has_var_kw (bool): Whether the callable accepts extra `**kwargs`.
+        consumed_names (frozenset[str]): All CLI names explicitly bound by parameters or dataclass fields.
+        simple_kw_names (tuple[str, ...]): Fast-path parameter names when only plain keyword arguments exist.
+
+    Examples:
+        ```python
+        from clio.plan import CallPlan
+
+
+        def power(base: int, exp: int = 2) -> int:
+            return base**exp
+
+
+        plan = CallPlan.compile_callable(power)
+        assert plan.invoke_callable(power, {"base": 3, "exp": 4}) == 81
+        ```
     """
 
     has_custom_call: bool = False
@@ -175,7 +265,15 @@ class CallPlan:
 
     @classmethod
     def from_compiled(cls, compiled: CompiledSpecs, *, has_custom_call: bool = True) -> Self:
-        r"""Construct a `CallPlan` directly from a [`CompiledSpecs`][clio.docstr.CompiledSpecs] result."""
+        r"""Build a `CallPlan` from a [`CompiledSpecs`][clio.docstr.CompiledSpecs] object.
+
+        Args:
+            compiled (CompiledSpecs): Compiled parameter and dataclass metadata.
+            has_custom_call (bool): Whether the target defines a runnable `__call__`.
+
+        Returns:
+            Self: Ready-to-use `CallPlan`.
+        """
         dc_bindings = tuple(DataclassBinding.from_tree(tree) for tree in compiled.dc_trees)
         self_dc_binding = (
             DataclassBinding.from_tree(compiled.self_dc_tree) if compiled.self_dc_tree is not None else None
@@ -219,7 +317,16 @@ class CallPlan:
         owner: Any = None,
         allow_self_dc: bool = False,
     ) -> Self:
-        r"""Compile a stateless `CallPlan` for an arbitrary sync or `async` callable using `annotationlib`."""
+        r"""Compile a `CallPlan` for any synchronous or `async` Python callable.
+
+        Args:
+            call_fn (Callable[..., Any]): Function or method to compile.
+            owner (Any): Optional enclosing class used for forward references and dataclass fusion.
+            allow_self_dc (bool): If `True` and `owner` is a `@dataclass`, fuse `owner`'s fields into the plan.
+
+        Returns:
+            Self: Compiled `CallPlan`.
+        """
         self_dc_cls = owner if (allow_self_dc and isinstance(owner, type) and dataclasses.is_dataclass(owner)) else None
         compiled = DocstringParser.compile_callable(
             call_fn,
@@ -231,7 +338,14 @@ class CallPlan:
 
     @classmethod
     def compile(cls, cmd_cls: type[Any]) -> Self:
-        r"""Compile a stateless `CallPlan` from a command class's `__call__` method using `annotationlib`."""
+        r"""Compile a `CallPlan` for a command class's `__call__` method.
+
+        Args:
+            cmd_cls (type[Any]): Target command class.
+
+        Returns:
+            Self: Compiled `CallPlan` (with `has_custom_call=False` for groups without `__call__`).
+        """
         if not DocstringParser.has_custom_call(cmd_cls):
             return cls(has_custom_call=False)
         return cls.compile_callable(cmd_cls.__call__, owner=cmd_cls, allow_self_dc=True)
@@ -241,7 +355,15 @@ class CallPlan:
         values: Mapping[str, Any],
         provided: frozenset[str] | None = None,
     ) -> frozenset[str]:
-        r"""Return CLI parameter names belonging to unactivated `optional_none` `@dataclass` subtrees."""
+        r"""Return CLI parameter names owned by unused optional (`| None`) `@dataclass` subtrees.
+
+        Args:
+            values (Mapping[str, Any]): Parsed CLI parameter values.
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+
+        Returns:
+            frozenset[str]: Parameter names belonging to inactive optional dataclasses.
+        """
         inactive: set[str] = set()
         if self.self_dc_binding is not None:
             inactive.update(self.self_dc_binding.inactive_cli_names(provided, values))
@@ -254,7 +376,15 @@ class CallPlan:
         values: Mapping[str, Any],
         provided: frozenset[str] | None = None,
     ) -> list[str]:
-        r"""Validate conditional required flags across any active `@dataclass` bindings."""
+        r"""Check for missing required CLI flags across all active `@dataclass` bindings.
+
+        Args:
+            values (Mapping[str, Any]): Parsed CLI parameter values.
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+
+        Returns:
+            list[str]: Missing required flag labels, if any.
+        """
         missing: list[str] = []
         if self.self_dc_binding is not None:
             missing.extend(
@@ -275,15 +405,15 @@ class CallPlan:
         *,
         provided: frozenset[str] | None = None,
     ) -> Any:
-        r"""Execute `fn` using the pre-compiled parameter binding plan.
+        r"""Call `fn` using the pre-compiled argument mapping and `@dataclass` builders.
 
         Args:
-            fn (Callable[..., Any]): Target callable to invoke.
-            values (Mapping[str, Any]): Coerced CLI argument dictionary.
-            provided (frozenset[str] | None): Explicitly provided CLI/env parameter names.
+            fn (Callable[..., Any]): Target function or method to invoke.
+            values (Mapping[str, Any]): Parsed CLI parameter values.
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
 
         Returns:
-            Any: Return value (or coroutine when `is_async` is `True`) produced by `fn`.
+            Any: Return value (or coroutine if `is_async` is `True`) produced by `fn`.
         """
         if self.simple_kw_names:
             return fn(**{name: values[name] for name in self.simple_kw_names if name in values})
@@ -321,15 +451,15 @@ class CallPlan:
         *,
         provided: frozenset[str] | None = None,
     ) -> Any:
-        r"""Execute `command.__call__` using the pre-compiled parameter binding plan.
+        r"""Populate any `@dataclass` fields on `command` and call `command.__call__`.
 
         Args:
             command (Any): Active command instance.
-            values (Mapping[str, Any]): Coerced CLI argument dictionary.
-            provided (frozenset[str] | None): Explicitly provided CLI/env parameter names.
+            values (Mapping[str, Any]): Parsed CLI parameter values.
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
 
         Returns:
-            Any: Return value (or coroutine when `is_async` is `True`) produced by `command.__call__`.
+            Any: Return value (or coroutine if `is_async` is `True`) produced by `command.__call__`.
         """
         if self.self_dc_binding is not None:
             hydrated = self.self_dc_binding.resolve_fields(
@@ -347,14 +477,16 @@ class CallPlan:
         *,
         provided: frozenset[str] | None = None,
     ) -> dict[str, Any]:
-        r"""Extract resolved command argument bindings from `values` without executing `__call__`.
+        r"""Build the final Python argument dictionary from parsed CLI values without running the command.
+
+        Used by `--dry-run` to show exact bound arguments and constructed `@dataclass` instances.
 
         Args:
-            values (Mapping[str, Any]): Coerced CLI parameter values.
-            provided (frozenset[str] | None): Explicitly provided CLI/env parameter names.
+            values (Mapping[str, Any]): Parsed CLI parameter values.
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
 
         Returns:
-            dict[str, Any]: Mapping of resolved parameter names to bound values.
+            dict[str, Any]: Map of parameter names to final bound Python values.
         """
         if self.simple_kw_names:
             return {name: values[name] for name in self.simple_kw_names if name in values}
@@ -395,16 +527,33 @@ class CallPlan:
 
 @dataclass(frozen=True, slots=True)
 class CommandSpec:
-    r"""Immutable, pre-compiled class metadata, scanner, and dispatch specification for a command.
+    r"""Cached metadata, argument scanner, and call plan compiled once per command class.
 
     Attributes:
         name (str): Default command trigger name.
-        aliases (tuple[str, ...]): Immutable tuple of command aliases.
-        description (str): Cleaned command description text.
-        help_text (str): Single-line command summary text.
-        docstring_spec (DocstringSpec): Cached docstring and parameter introspection result.
-        call_plan (CallPlan): Pre-compiled `__call__` dispatch plan.
-        scan_plan (ScanPlan): Pre-compiled $O(1)$ CLI token scanner.
+        aliases (tuple[str, ...]): Alternative trigger names for the command.
+        description (str): Full command description text for `--help`.
+        help_text (str): Short one-line summary for parent subcommand tables.
+        docstring_spec (DocstringSpec): Cached docstring text and parameter definitions.
+        call_plan (CallPlan): Pre-built execution plan for calling `__call__`.
+        scan_plan (ScanPlan): Pre-built CLI flag and positional argument scanner.
+
+    Examples:
+        ```python
+        from clio.command import Command
+        from clio.plan import CommandSpec
+
+
+        class Ping(Command):
+            '''Check service connectivity.'''
+
+            def __call__(self, host: str = "localhost") -> str:
+                return host
+
+
+        spec = CommandSpec.compile(Ping)
+        assert spec.name == "ping"
+        ```
     """
 
     name: str
@@ -417,10 +566,18 @@ class CommandSpec:
 
     @staticmethod
     def get_cmd_meta(target_cls: type[Any], attr: str, default: Any = "") -> Any:
-        r"""Extract class-level command metadata (`name`, `aliases`, `description`, `help_text`) safely.
+        r"""Safely read class-level command metadata (`name`, `aliases`, `description`, `help_text`).
 
-        Handles `@dataclass(slots=True)` classes where slotted attributes become `member_descriptor`
-        objects and distinguishes `init=True` CLI fields from command metadata without evaluating `__annotate__`.
+        Handles slotted `@dataclass` classes without mistaking `init=True` CLI fields (such as a
+        field named `name: str`) or slot descriptors for command metadata.
+
+        Args:
+            target_cls (type[Any]): Command or `@dataclass` class to inspect.
+            attr (str): Metadata attribute name to look up.
+            default (Any): Fallback value when `attr` is not set as class metadata.
+
+        Returns:
+            Any: Resolved class metadata value, or `default`.
         """
         if dataclasses.is_dataclass(target_cls):
             for f in dataclasses.fields(target_cls):
@@ -440,10 +597,10 @@ class CommandSpec:
 
     @classmethod
     def compile(cls, cmd_cls: type[Any]) -> Self:
-        r"""Compile an immutable `CommandSpec` for a `BaseCommand` subclass.
+        r"""Compile a complete, cached `CommandSpec` for a command class.
 
         Args:
-            cmd_cls (type[Any]): Target command subclass.
+            cmd_cls (type[Any]): Subclass of [`BaseCommand`][clio.command.BaseCommand] to compile.
 
         Returns:
             Self: Compiled `CommandSpec` instance.

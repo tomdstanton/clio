@@ -1,5 +1,6 @@
-r"""`pytest-benchmark` regression suite, footprint audit, and `docs/benchmarks.md` generator for `clio`."""
+r"""`pytest-benchmark` regression suite, footprint audit, and `docs/assets/benchmarks/` exporter for `clio`."""
 
+import dataclasses
 import io
 import json
 import platform
@@ -18,13 +19,10 @@ from clio.color import BoxStyle, Colors, Style
 from clio.command import Command, CommandGroup, DataclassCommand
 from clio.docstr import CompiledSpecs, DataclassTree, DocstringParser, DocstringSpec
 from clio.help import HelpFormatter
-from clio.markdown import MarkdownWriter
 from clio.parser import CliError, OptionBinding, ScanPlan, ScanResult
 from clio.plan import CallPlan, CommandSpec, DataclassBinding
 from clio.runner import TargetSpec
 from clio.spinner import SpinnerConfig
-
-DOCS_BENCHMARKS_PATH = Path(__file__).resolve().parents[1] / "docs" / "benchmarks.md"
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,21 +31,10 @@ class BenchmarkCase:
 
     case_id: str
     name: str
+    short_label: str
     category: str
     description: str
     max_median_us: float
-
-
-@dataclass(frozen=True, slots=True)
-class BenchmarkMetric:
-    """Immutable statistical summary extracted from `pytest-benchmark` JSON output."""
-
-    case: BenchmarkCase
-    median_us: float
-    mean_us: float
-    min_us: float
-    p95_us: float
-    ops_per_sec: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,18 +45,9 @@ class ArchitectureFootprint:
     module_name: str
     role: str
     size_bytes: int
+    unslotted_size_bytes: int
     is_frozen: bool
     has_slots: bool
-
-
-@dataclass(frozen=True, slots=True)
-class BenchmarkReport:
-    """Aggregated benchmark suite report for Zensical Markdown rendering."""
-
-    python_version: str
-    platform_label: str
-    metrics: tuple[BenchmarkMetric, ...]
-    footprints: tuple[ArchitectureFootprint, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,26 +143,30 @@ class BenchClusterGroup(CommandGroup):
 
 
 class BenchmarkSuite:
-    """Canonical registry of `clio` benchmarks, footprint audits, and docs rendering."""
+    """Canonical registry of `clio` benchmarks, footprint audits, and docs asset exporting."""
 
+    ASSETS_DIR: ClassVar[Path] = Path(__file__).resolve().parents[1] / "docs" / "assets" / "benchmarks"
     CASES: ClassVar[tuple[BenchmarkCase, ...]] = (
         BenchmarkCase(
             case_id="cmd_subclass_def",
             name="Command Subclass Definition",
+            short_label="Command Subclass Def",
             category="Compile",
-            description="Define a `Command` subclass (`__init_subclass__` with PEP 649 lazy `__annotate__`).",
+            description="Define a `Command` subclass with deferred type annotations.",
             max_median_us=100.0,
         ),
         BenchmarkCase(
             case_id="spec_compile_cold",
             name="Cold CommandSpec Compilation",
+            short_label="Cold CommandSpec Compile",
             category="Compile",
-            description="Single-pass cold introspection (`annotationlib` + `ScanPlan.compile` + `CallPlan.compile`).",
+            description="Single-pass cold introspection (annotations + `ScanPlan.compile` + `CallPlan.compile`).",
             max_median_us=750.0,
         ),
         BenchmarkCase(
             case_id="cmd_init_warm",
             name="Warm Command Instantiation",
+            short_label="Warm Command Init",
             category="Runtime",
             description="Instantiate a `Command` subclass when `CommandSpec` is already cached on the class.",
             max_median_us=25.0,
@@ -192,6 +174,7 @@ class BenchmarkSuite:
         BenchmarkCase(
             case_id="dataclass_binding_compile",
             name="DataclassCommand Spec Compilation",
+            short_label="DataclassCommand Compile",
             category="Compile",
             description="Wrap a `@dataclass(frozen=True, slots=True)` via `Command.from_dataclass()` with cached `DocstringSpec`.",
             max_median_us=400.0,
@@ -199,13 +182,15 @@ class BenchmarkSuite:
         BenchmarkCase(
             case_id="cli_build_tree",
             name="Lazy CLI Route Indexing",
+            short_label="Lazy CLI Route Index",
             category="Build",
-            description="Construct `Cli` and lazily index `Command`, `CommandGroup`, and `@dataclass` routes without evaluating `__annotate__`.",
+            description="Construct `Cli` and lazily index `Command`, `CommandGroup`, and `@dataclass` routes without inspecting unused commands.",
             max_median_us=100.0,
         ),
         BenchmarkCase(
             case_id="cli_run_dispatch",
             name="ScanPlan Parse & CallPlan Dispatch",
+            short_label="ScanPlan + CallPlan Run",
             category="Runtime",
             description="End-to-end `cli.run([...])` native `ScanPlan.parse()` and fast-path `CallPlan.invoke()` dispatch.",
             max_median_us=150.0,
@@ -213,20 +198,23 @@ class BenchmarkSuite:
         BenchmarkCase(
             case_id="cli_run_dataclass",
             name="Frozen @dataclass CLI Hydration",
+            short_label="Frozen @dataclass Run",
             category="Runtime",
-            description="End-to-end `cli.run([...])` hydrating a `@dataclass(frozen=True, slots=True)` payload.",
+            description="End-to-end `cli.run([...])` building a `@dataclass(frozen=True, slots=True)` command payload.",
             max_median_us=150.0,
         ),
         BenchmarkCase(
             case_id="recursive_dataclass_unpack",
             name="Recursive @dataclass Unpacking",
+            short_label="Recursive @dataclass Run",
             category="Runtime",
-            description="End-to-end `cli.run([...])` hydrating nested `@dataclass`es with auto-prefixing and optional `| None` lazy hydration.",
+            description="End-to-end `cli.run([...])` building nested `@dataclass` parameters with auto-prefixing and optional `| None` activation.",
             max_median_us=250.0,
         ),
         BenchmarkCase(
             case_id="stream_io_json_encode",
             name="Binary UTF-8 StreamIO JSON Emit",
+            short_label="Binary StreamIO JSON",
             category="Agent I/O",
             description="Single-pass C `JSONEncoder` serialization of `AgentResult` (`@dataclass` + UTF-8 + captured TSV) to `io.BytesIO`.",
             max_median_us=250.0,
@@ -234,6 +222,7 @@ class BenchmarkSuite:
         BenchmarkCase(
             case_id="color_style_render",
             name="Style Composition & ANSI Helpers",
+            short_label="Style & ANSI Helpers",
             category="Runtime",
             description="Compose frozen `Style` objects, format text, and compute `Colors.visible_len()`.",
             max_median_us=25.0,
@@ -241,6 +230,7 @@ class BenchmarkSuite:
         BenchmarkCase(
             case_id="cli_to_markdown",
             name="Zero-Dependency Markdown Generation",
+            short_label="Markdown Docs Render",
             category="Docs",
             description="Render complete CLI reference documentation via `cli.to_markdown()`.",
             max_median_us=600.0,
@@ -248,6 +238,7 @@ class BenchmarkSuite:
         BenchmarkCase(
             case_id="cli_format_help_boxed",
             name="Boxed Multi-Column ANSI Help",
+            short_label="Boxed Multi-Column Help",
             category="Docs",
             description="Render Unicode boxed multi-column `--help` panels via `HelpFormatter` and `Colors.box()`.",
             max_median_us=500.0,
@@ -262,6 +253,7 @@ class BenchmarkSuite:
         benchmark.group = case.category
         benchmark.extra_info["case_id"] = case.case_id
         benchmark.extra_info["name"] = case.name
+        benchmark.extra_info["short_label"] = case.short_label
         benchmark.extra_info["category"] = case.category
         benchmark.extra_info["description"] = case.description
         benchmark.extra_info["max_median_us"] = case.max_median_us
@@ -386,6 +378,7 @@ class BenchmarkSuite:
         ]
 
         footprints: list[ArchitectureFootprint] = []
+        unslotted_size_cache: dict[int, int] = {}
         for instance, mod_name, role in entries:
             cls = type(instance)
             slots: tuple[str, ...] = getattr(cls, "__slots__", ())
@@ -396,12 +389,22 @@ class BenchmarkSuite:
             except FrozenInstanceError:
                 is_frozen = True
 
+            n_fields = len(slots)
+            if n_fields not in unslotted_size_cache:
+                probe_cls = dataclasses.make_dataclass(
+                    f"_UnslottedProbe{n_fields}",
+                    [(f"f{i}", object) for i in range(n_fields)],
+                )
+                probe_inst = probe_cls(*(None,) * n_fields)
+                unslotted_size_cache[n_fields] = sys.getsizeof(probe_inst) + sys.getsizeof(probe_inst.__dict__)
+
             footprints.append(
                 ArchitectureFootprint(
                     struct_name=cls.__name__,
                     module_name=mod_name,
                     role=role,
                     size_bytes=sys.getsizeof(instance),
+                    unslotted_size_bytes=unslotted_size_cache[n_fields],
                     is_frozen=is_frozen,
                     has_slots=has_slots,
                 )
@@ -409,199 +412,28 @@ class BenchmarkSuite:
         return tuple(footprints)
 
     @classmethod
-    def report_from_json(cls, json_path: Path) -> BenchmarkReport:
-        """Construct a `BenchmarkReport` from `pytest-benchmark`'s `--benchmark-json` output."""
-        payload = json.loads(json_path.read_text(encoding="utf-8"))
-        by_id: dict[str, dict[str, Any]] = {}
-        for entry in payload.get("benchmarks", ()):
-            extra = entry.get("extra_info") or {}
-            case_id = extra.get("case_id")
-            if isinstance(case_id, str):
-                by_id[case_id] = entry
+    def export_assets(cls, json_path: Path, assets_dir: Path | None = None) -> Path:
+        """Write committed `pytest_benchmark.json` and `summary.json` files for Zensical `xy` charts."""
+        out_dir = cls.ASSETS_DIR if assets_dir is None else assets_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
 
-        metrics: list[BenchmarkMetric] = []
-        for case in cls.CASES:
-            entry = by_id[case.case_id]
-            stats = entry["stats"]
-            data = sorted(stats.get("data") or ())
-            if data:
-                p95_us = data[min(len(data) - 1, int(len(data) * 0.95))] * 1_000_000.0
-            else:
-                p95_us = (stats["q3"] + stats["stddev"]) * 1_000_000.0
-            metrics.append(
-                BenchmarkMetric(
-                    case=case,
-                    median_us=stats["median"] * 1_000_000.0,
-                    mean_us=stats["mean"] * 1_000_000.0,
-                    min_us=stats["min"] * 1_000_000.0,
-                    p95_us=p95_us,
-                    ops_per_sec=stats["ops"],
-                )
-            )
-
-        return BenchmarkReport(
-            python_version=f"Python {platform.python_version()} ({platform.python_implementation()})",
-            platform_label=f"{platform.system()} {platform.release()} ({platform.machine()})",
-            metrics=tuple(metrics),
-            footprints=cls.collect_architecture_footprints(),
+        bench_payload = json.loads(json_path.read_text(encoding="utf-8"))
+        (out_dir / "pytest_benchmark.json").write_text(
+            json.dumps(bench_payload, indent=2) + "\n",
+            encoding="utf-8",
         )
 
-    @staticmethod
-    def render_markdown(report: BenchmarkReport) -> str:
-        """Render the BenchmarkReport into a Zensical-compatible Markdown page."""
-        chart_labels = ", ".join(f'"{m.case.case_id}"' for m in report.metrics)
-        chart_values = ", ".join(f"{m.median_us:.2f}" for m in report.metrics)
-        max_y = max(max(m.median_us for m in report.metrics) * 1.15, 50.0)
-
-        metric_rows = [
-            (
-                f"**{m.case.name}**<br><small>{m.case.description}</small>",
-                f"`{m.case.category}`",
-                f"`{m.median_us:.2f}`",
-                f"`{m.mean_us:.2f}`",
-                f"`{m.p95_us:.2f}`",
-                f"`{m.min_us:.2f}`",
-                f"`{m.ops_per_sec:,.0f}`",
-                f"`<= {m.case.max_median_us:.0f}`",
-            )
-            for m in report.metrics
-        ]
-        footprint_rows = [
-            (
-                f"[`{fp.struct_name}`][{fp.module_name}.{fp.struct_name}]",
-                f"`{fp.module_name}`",
-                f"`{fp.size_bytes}`",
-                "`Yes`" if fp.is_frozen else "`No`",
-                "`Yes`" if fp.has_slots else "`No`",
-                fp.role,
-            )
-            for fp in report.footprints
-        ]
-        comparison_rows = (
-            (
-                "**Runtime Dependencies**",
-                "**0** (`stdlib` + `annotationlib` only)",
-                "`typing-extensions`",
-                "`attrs`, `rich`, `docstring-parser`",
-                "`click`, `rich`, `shellingham`, `typing-extensions`",
-            ),
-            (
-                "**Annotation Engine**",
-                "**Native PEP 649 `__annotate__` + `Format.FORWARDREF` + PEP 695 `type`** (lazy on matched route only)",
-                "Pydantic-style class field evaluation across tree",
-                "`typing.get_type_hints` + `Annotated` inspection",
-                "`typing.get_type_hints` + Click `OptionInfo`",
-            ),
-            (
-                "**Async & Spinners**",
-                "**Pay-only-when-used `async` + thread-backed `@Spinner`** (`CLIO_AGENT=1` / `--json` aware)",
-                "Always-async `asyncio.run()` + `asyncio` spinner",
-                "Sync-first (`rich` spinners external)",
-                "Sync-only unless manually wrapped",
-            ),
-            (
-                "**Dispatch Overhead**",
-                "**Native `ScanPlan` + `CallPlan`** — zero `argparse` / `Namespace` / runtime `inspect`",
-                "Class hydration + coroutine loop startup",
-                "Runtime token coercion & binding",
-                "Click context stack + callback wrapper frames",
-            ),
-            (
-                "**Help & Error Rendering**",
-                "Direct ANSI SGR (`HelpFormatter`), lazy `difflib` on error only",
-                "Custom ANSI formatter",
-                "`rich` console layout & table rendering",
-                "`rich` traceback & box rendering",
-            ),
-            (
-                "**Docs & Agent Native**",
-                "Binary UTF-8 `StreamIO`, zero-edit `clio script.py[:Cls.method]`, `to_markdown()`, `to_json_schema()`, `SKILL.md`, `--json` / `--dry-run`",
-                "Docs only",
-                "Sphinx / MkDocs plugin",
-                "`typer-cli` external package",
-            ),
+        summary_payload = {
+            "python_version": f"Python {platform.python_version()} ({platform.python_implementation()})",
+            "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+            "cases": [dataclasses.asdict(case) for case in cls.CASES],
+            "footprints": [dataclasses.asdict(fp) for fp in cls.collect_architecture_footprints()],
+        }
+        (out_dir / "summary.json").write_text(
+            json.dumps(summary_payload, indent=2) + "\n",
+            encoding="utf-8",
         )
-
-        md = (
-            MarkdownWriter()
-            .heading("Performance & Architecture Benchmarks", level=1)
-            .paragraph(
-                "`clio` is engineered around a strict **Stateless Specification / Stateful Execution** split\n"
-                "built natively on Python 3.14's `annotationlib` (PEP 649 / PEP 749) and a custom zero-`argparse`\n"
-                "token scanner (`ScanPlan`). Expensive introspection (`annotationlib`, `inspect.signature`,\n"
-                "PEP 695 `TypeAliasType` unwrapping, docstring parsing, `Annotated[T, Arg(...)]` extraction,\n"
-                "and recursive `@dataclass` field binding) happens **lazily on the matched command path only** and is\n"
-                "cached in immutable `@dataclass(frozen=True, slots=True)` specifications."
-            )
-            .admonition(
-                "info",
-                "Benchmark Environment",
-                (
-                    f"- **Runtime**: `{report.python_version}`",
-                    f"- **Platform**: `{report.platform_label}`",
-                    "- **Suite**: `benchmarks/bench_clio.py` (`pytest-benchmark` regression gate via `just bench`)",
-                ),
-            )
-            .heading("Lifecycle Architecture", level=2)
-            .code_block(
-                "flowchart LR\n"
-                '    A["Lazy Route Indexing\\n(Cli.add_command)"] --> B["O(depth) Subcommand Match\\n(Zero Sibling __annotate__)"]\n'
-                '    B --> C["Single-Pass Spec Compile\\n(annotationlib + ScanPlan + CallPlan)"]\n'
-                '    C --> D["O(1) Token Scan & Dispatch\\n(ScanPlan.parse + CallPlan.invoke)"]',
-                lang="mermaid",
-            )
-            .heading("Micro-Benchmark Results", level=2)
-            .table(
-                (
-                    "Benchmark",
-                    "Category",
-                    "Median (µs)",
-                    "Mean (µs)",
-                    "P95 (µs)",
-                    "Min (µs)",
-                    "Throughput (ops/s)",
-                    "Budget (µs)",
-                ),
-                metric_rows,
-                alignments=("left", "left", "right", "right", "right", "right", "right", "right"),
-            )
-            .heading("Median Latency Breakdown (µs)", level=3)
-            .code_block(
-                "xychart-beta\n"
-                '    title "clio Lifecycle Median Latency (microseconds, lower is better)"\n'
-                f"    x-axis [{chart_labels}]\n"
-                f'    y-axis "Latency (us)" 0 --> {max_y:.0f}\n'
-                f"    bar [{chart_values}]",
-                lang="mermaid",
-            )
-            .heading("Frozen Slotted Specification Footprint", level=2)
-            .paragraph(
-                "Every specification and configuration object in `clio` uses `@dataclass(frozen=True, slots=True)`\n"
-                "to eliminate per-instance `__dict__` allocation and prevent accidental state mutation across runs."
-            )
-            .table(
-                ("Dataclass", "Module", "Shallow Size (Bytes)", "Frozen", "Slotted", "Architectural Role"),
-                footprint_rows,
-                alignments=("left", "left", "right", "center", "center", "left"),
-            )
-            .heading("Why `clio` Stays Fast vs. `clypi`, `cyclopts` & `typer`", level=2)
-            .table(("Dimension", "`clio` (Python 3.14+)", "`clypi`", "`cyclopts`", "`typer`"), comparison_rows)
-            .heading("Running & Updating Benchmarks", level=2)
-            .paragraph(
-                "Run the `pytest-benchmark` regression gate on demand (or as part of `just ci`), refresh your local "
-                "baseline, or regenerate `docs/benchmarks.md`:"
-            )
-            .code_block(
-                "# Run pytest-benchmark regression gate (auto-saves baseline on first run; fails on >15% median regression)\n"
-                "just bench\n\n"
-                "# Refresh local baseline after intentional performance changes\n"
-                "just bench --save\n\n"
-                "# Regenerate docs/benchmarks.md from fresh pytest-benchmark measurements\n"
-                "just bench --update",
-                lang="bash",
-            )
-        )
-        return f"{md.render()}\n"
+        return out_dir
 
 
 class TestClioBenchmarks:
@@ -716,11 +548,11 @@ class TestClioBenchmarks:
 
 @dataclass(frozen=True, slots=True)
 class RunBenchmarks:
-    """Run `clio` `pytest-benchmark` regression gate and optionally update `docs/benchmarks.md`.
+    """Run `clio` `pytest-benchmark` regression gate and optionally export `docs/assets/benchmarks/` JSON files.
 
     Args:
         save: Record and overwrite the baseline in `storage` without comparing against prior baselines.
-        update: Regenerate `docs/benchmarks.md` from fresh `pytest-benchmark` JSON measurements.
+        update: Export fresh `pytest_benchmark.json` and `summary.json` into `docs/assets/benchmarks/`.
         fail_pct: Maximum allowed median regression percentage relative to the saved baseline.
         storage: Directory storing `pytest-benchmark` baseline JSON snapshots.
     """
@@ -780,11 +612,8 @@ class RunBenchmarks:
             if proc.returncode != 0:
                 raise CliError(f"Benchmark regression gate failed ({mode})", exit_code=proc.returncode)
             if self.update:
-                report = BenchmarkSuite.report_from_json(json_out)
-                rendered = BenchmarkSuite.render_markdown(report)
-                DOCS_BENCHMARKS_PATH.parent.mkdir(parents=True, exist_ok=True)
-                DOCS_BENCHMARKS_PATH.write_text(rendered, encoding="utf-8")
-                StreamIO.write(f"Updated {DOCS_BENCHMARKS_PATH}")
+                out_dir = BenchmarkSuite.export_assets(json_out)
+                StreamIO.write(f"Updated benchmark assets in {out_dir}")
 
         return {"cases": len(BenchmarkSuite.CASES), "mode": mode, "updated": self.update}
 

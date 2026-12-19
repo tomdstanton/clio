@@ -1,6 +1,6 @@
 [project]
 site_url = "https://tomdstanton.github.io/clio/"
-site_name = "clio"
+site_name = "clio docs"
 site_description = "Fast, lightweight, agent-native CLI framework for modern Python"
 site_author = "Tom Stanton"
 copyright = "Copyright &copy; 2026 Tom Stanton — clio"
@@ -25,10 +25,16 @@ nav = [
   ] },
 ]
 
-extra_css = ["stylesheets/extra.css"]
+extra_css = [
+  "stylesheets/extra.css",
+]
+extra_javascript = [
+  "javascripts/xy-mount.js",
+]
 
 [project.theme]
 custom_dir = "docs/overrides"
+favicon = "assets/favicon.svg"
 language = "en"
 features = [
   "announce.dismiss",
@@ -60,8 +66,8 @@ logo = "lucide/terminal"
 repo = "fontawesome/brands/github"
 
 [project.theme.font]
-text = "Inter"
-code = "JetBrains Mono"
+text = "Marcellus"
+code = "IBM Plex Mono"
 
 [[project.theme.palette]]
 media = "(prefers-color-scheme)"
@@ -71,16 +77,16 @@ toggle.name = "Switch to light mode"
 [[project.theme.palette]]
 media = "(prefers-color-scheme: light)"
 scheme = "default"
-primary = "purple"
-accent = "purple"
+primary = "orange"
+accent = "red"
 toggle.icon = "lucide/sun"
 toggle.name = "Switch to dark mode"
 
 [[project.theme.palette]]
 media = "(prefers-color-scheme: dark)"
 scheme = "slate"
-primary = "purple"
-accent = "purple"
+primary = "orange"
+accent = "red"
 toggle.icon = "lucide/moon"
 toggle.name = "Switch to system preference"
 
@@ -113,8 +119,13 @@ enabled = true
 [project.plugins.glightbox]
 enabled = true
 
+[project.plugins.markdown-exec]
+enabled = true
+languages = ["python"]
+
 [project.plugins.privacy]
 enabled = true
+assets_exclude = ["upload.wikimedia.org/*", "https://upload.wikimedia.org/*"]
 
 [project.plugins.social]
 enabled = true
@@ -133,7 +144,7 @@ exclude = ["index.md", "reference/**"]
 
 [project.plugins.llmstxt]
 enabled = true
-markdown_description = "clio (pyclio): Lightweight, zero-dependency, agent-native CLI framework for Python 3.14+."
+markdown_description = "clio (pyclio): Fast, lightweight, agent-native CLI framework for modern Python."
 full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]

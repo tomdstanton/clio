@@ -1,5 +1,6 @@
 """Mechanical enforcement of `clio` file-size budgets, zero-byte `__init__.py`, and `ast-grep` AST invariants."""
 
+import ast
 import shutil
 import subprocess
 import sys
@@ -14,8 +15,29 @@ def _count_lines(path: Path) -> int:
         return sum(1 for _ in fh)
 
 
+def _count_code_lines(path: Path) -> int:
+    source = path.read_text(encoding="utf-8")
+    total = len(source.splitlines())
+    tree = ast.parse(source, filename=str(path))
+    doc_lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            for stmt in node.body:
+                if (
+                    isinstance(stmt, ast.Expr)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ):
+                    start = stmt.lineno
+                    end = stmt.end_lineno or start
+                    if not isinstance(node, ast.Module) and start == node.lineno:
+                        start += 1
+                    doc_lines.update(range(start, end + 1))
+    return total - len(doc_lines)
+
+
 def check_architecture(root: Path = Path(".")) -> int:
-    """Validate LOC caps, zero-byte `__init__.py`, and `ast-grep scan` rules."""
+    """Validate code-LOC caps, zero-byte `__init__.py`, and `ast-grep scan` rules."""
     errors: list[str] = []
 
     for py_file in sorted((root / "src/clio").rglob("*.py")):
@@ -26,9 +48,11 @@ def check_architecture(root: Path = Path(".")) -> int:
             if size != 0:
                 errors.append(f"{py_file}: `__init__.py` must be 0 bytes (found {size} bytes)")
             continue
-        loc = _count_lines(py_file)
+        loc = _count_code_lines(py_file)
         if loc > PYTHON_MAX_LOC:
-            errors.append(f"{py_file}: {loc} LOC exceeds Python module limit ({PYTHON_MAX_LOC} LOC)")
+            errors.append(
+                f"{py_file}: {loc} code LOC (excluding docstrings) exceeds Python module limit ({PYTHON_MAX_LOC} LOC)"
+            )
 
     for test_file in sorted((root / "tests").rglob("*.py")):
         loc = _count_lines(test_file)

@@ -16,9 +16,9 @@
 
 <img align="right" src="https://upload.wikimedia.org/wikipedia/commons/a/a2/Palestra_grande_di_pompei%2C_affreschi_di_Moregine%2C_primo_triclinio_%2C_IV_stile%2C_epoca_neroniana%2C_le_muse_03_clio.jpg" alt="Clio" width="200">
 
-**clio** (`pyclio`) turns ordinary Python functions, dataclasses, and classes into fast, polished command-line tools using the type hints and docstrings you already write—with **zero third-party runtime dependencies**.
+**clio** (`pyclio`) turns ordinary Python functions, dataclasses, and classes into fast, polished command-line tools using the type hints and docstrings you already write, with **zero third-party runtime dependencies**.
 
-A single command definition serves both people and automation. Interactive terminals get clean help panels, typo suggestions, and progress spinners; scripts and AI coding agents get structured `--json` output, `--dry-run` argument validation, `--schema` JSON Schemas, and Markdown / `SKILL.md` docs out of the box. You can also run any existing Python function directly from the terminal with the built-in `clio` runner—no boilerplate or file edits required.
+A single command definition serves both people and automation. Interactive terminals get clean help panels, typo suggestions, and progress spinners; scripts and AI coding agents get structured `--json` output, `--dry-run` argument validation, `--schema` JSON Schemas, and Markdown / `SKILL.md` docs out of the box. You can also run any existing Python function directly from the terminal with the built-in `clio` runner, no boilerplate or file edits required.
 
 <br clear="right"/>
 
@@ -29,7 +29,7 @@ Building a command-line interface in Python has long meant choosing between two 
 - **`argparse`** ships with Python and starts fast, but requires repetitive boilerplate that duplicates your function signatures, types, defaults, and help text.
 - **Type-driven frameworks** like `click`, `typer`, and `cyclopts` eliminate that boilerplate, but pull in large third-party dependency trees (`click`, `rich`, `attrs`, and more) that bloat environments and add noticeable cold-startup lag on every command invocation.
 
-Python 3.14 finally introduced built-in deferred type-hint inspection in the standard library. `clio` builds directly on modern Python so you get concise, type-safe CLIs—along with first-class structured output for automation and AI agents—with zero runtime dependencies and near-instant startup.
+Python 3.14 finally introduced built-in deferred type-hint inspection in the standard library. `clio` builds directly on modern Python so you get concise, type-safe CLIs, along with first-class structured output for automation and AI agents, with zero runtime dependencies and near-instant startup.
 
 ## Installation
 
@@ -118,7 +118,7 @@ python webctl.py serve --host 0.0.0.0 -p 9000 -w 8
 
 ### 3. Zero-edit `clio` runner and AI agent flags
 
-Run any existing Python script, function, dataclass, or module directly from the terminal without importing `clio`—and use built-in flags whenever scripts or AI agents need structured output:
+Run any existing Python script, function, dataclass, or module directly from the terminal without importing `clio`, and use built-in flags whenever scripts or AI agents need structured output:
 
 ```bash
 # Call any Python function directly from a file or installed module
@@ -135,7 +135,7 @@ clio webctl.py --skill > SKILL.md
 
 ## Design
 
-- **Zero runtime dependencies**: Built strictly on Python 3.14+'s standard library—nothing extra to install, version-pin, or import at startup.
+- **Zero runtime dependencies**: Built strictly on Python 3.14+'s standard library, nothing extra to install, version-pin, or import at startup.
 - **Lazy subcommand inspection**: Routing to a subcommand only evaluates the type hints and docstrings of the command you actually invoked, so large multi-command CLIs stay fast.
 - **Humans and AI agents from one definition**: Interactive terminals get readable boxed help, typo suggestions, and animated spinners; automated workflows get `--json`, `--dry-run`, `--schema`, `--help-md`, `--skill`, and compact `CLIO_AGENT=1` errors without maintaining separate interfaces.
 - **Binary-first UTF-8 and safe UNIX pipes**: Writes raw UTF-8 bytes directly to output streams (avoiding platform locale encoding quirks) and supports declarative `Arg(block_tty=...)` guards so `-` pipes don't hang waiting on a terminal keyboard or dump binary data onto a live terminal.
@@ -147,6 +147,6 @@ See the [online documentation](https://tomdstanton.github.io/clio/) for architec
 
 `clio`'s roadmap is **guided by user demand** via [GitHub Issues](https://github.com/tomdstanton/clio/issues), while preserving zero third-party runtime dependencies and fast Python 3.14+ startup. Currently planned:
 
-- **Pydantic `BaseModel` compatibility** — zero-dependency recursive flag unpacking and automatic `--json` serialization for Pydantic models.
+- **Pydantic `BaseModel` compatibility** ,  zero-dependency recursive flag unpacking and automatic `--json` serialization for Pydantic models.
 
 See [ROADMAP.md](https://github.com/tomdstanton/clio/blob/main/ROADMAP.md) for details or open an issue to suggest what should be built next.

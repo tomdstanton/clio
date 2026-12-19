@@ -1,4 +1,4 @@
-r"""Zero-dependency ANSI multi-column help, usage, and boxed error panel formatter (`HelpFormatter`)."""
+r"""Terminal help screen, usage line, and boxed error renderer (`HelpFormatter`)."""
 
 import enum
 import os
@@ -14,21 +14,31 @@ from clio.parser import ScanPlan
 
 @dataclass(frozen=True, slots=True)
 class HelpFormatter:
-    r"""Immutable, zero-dependency ANSI help, usage, and error panel renderer for `clio` commands.
+    r"""Customizable terminal formatter for `--help` screens, `usage:` lines, and error panels.
 
-    Renders structured multi-column panels (`╭─ Options ───╮`) by default for interactive
-    human terminals and automatically degrades to compact unboxed sections when `CLIO_AGENT=1`
-    (`agent_mode=True`) or `TERM=dumb`.
+    Draws clean rounded boxes (`╭─ Options ───╮`) in interactive terminals and switches
+    automatically to compact plain sections when `CLIO_AGENT=1`, `agent_mode=True`, or
+    `TERM=dumb` is set.
 
     Attributes:
-        max_width (int): Maximum panel / line wrap width in terminal columns.
-        col_width (int): Minimum target column offset before descriptions begin.
-        indent (int): Leading space indentation for unboxed item rows.
-        show_defaults (bool): Append `[default: ...]` / `[required]` hints to option descriptions.
-        show_env (bool): Append `[env: ...]` hints to parameters backed by `Arg.env`.
-        show_types (bool): Display uppercase `TYPE` / choices column inside parameter sections.
-        boxed (bool): Wrap help sections and interactive parse errors in Unicode/ASCII panels.
-        box_style (BoxStyle): Border glyph specification (`BoxStyle.ROUNDED` by default).
+        max_width (int): Maximum line or box width in terminal columns (defaults to `100`).
+        col_width (int): Minimum starting column for parameter descriptions (defaults to `28`).
+        indent (int): Leading spaces used for items in unboxed mode (defaults to `2`).
+        show_defaults (bool): Show `[default: ...]` and `[required]` badges next to options.
+        show_env (bool): Show `[env: VAR]` badges for parameters backed by environment variables.
+        show_types (bool): Show uppercase type or choice badges (`INT`, `PATH`, `{a|b}`) in help rows.
+        boxed (bool): Draw framed panels around help sections and interactive parse errors.
+        box_style (BoxStyle): Border character preset used when `boxed` is `True`.
+
+    Examples:
+        ```python
+        from clio.cli import Cli
+        from clio.color import BoxStyle
+        from clio.help import HelpFormatter
+
+        fmt = HelpFormatter(max_width=88, box_style=BoxStyle.SQUARE)
+        cli = Cli(prog="mytool", formatter=fmt)
+        ```
     """
 
     PANEL_BORDER_STYLE: ClassVar[Style] = Style(fg=Colors.CYAN, dim=True)
@@ -54,7 +64,15 @@ class HelpFormatter:
     box_style: BoxStyle = BoxStyle.ROUNDED
 
     def should_box(self, *, agent_mode: bool | None = None) -> bool:
-        r"""Return `True` when boxed panel rendering should be active for the current environment."""
+        r"""Check whether boxed panels should be drawn in the current terminal environment.
+
+        Args:
+            agent_mode (bool | None): Explicitly disable boxes (`True`) or ignore `CLIO_AGENT` (`False`).
+                When `None`, checks the `CLIO_AGENT` environment variable.
+
+        Returns:
+            bool: `True` when framed boxes should be rendered.
+        """
         if not self.boxed or agent_mode is True:
             return False
         if agent_mode is None and os.environ.get("CLIO_AGENT", "").strip().lower() in ("1", "true", "yes", "on"):
@@ -62,7 +80,11 @@ class HelpFormatter:
         return os.environ.get("TERM") != "dumb"
 
     def effective_width(self) -> int:
-        r"""Resolve flush panel width as `min(terminal_columns, max_width)` (minimum 40 columns)."""
+        r"""Compute the active output width clamped between `40` columns and `self.max_width`.
+
+        Returns:
+            int: Target column width based on the terminal window size and `max_width`.
+        """
         term_cols = shutil.get_terminal_size(fallback=(self.max_width, 24)).columns
         detected = term_cols if term_cols > 0 else self.max_width
         return max(40, min(detected, self.max_width))
@@ -74,7 +96,23 @@ class HelpFormatter:
         suggestions: Sequence[str] = (),
         title: str = "Error",
     ) -> str:
-        r"""Render a red-bordered interactive error panel with optional fuzzy match hints."""
+        r"""Render a red-bordered terminal error box with an optional "Did you mean?" hint.
+
+        Args:
+            message (str): Error text to display inside the box.
+            suggestions (Sequence[str]): Close matching flag or subcommand names.
+            title (str): Heading shown in the top border (defaults to `"Error"`).
+
+        Returns:
+            str: Framed error box string (without a trailing newline).
+
+        Examples:
+            ```python
+            from clio.help import HelpFormatter
+
+            print(HelpFormatter.DEFAULT.format_error_box("Unknown flag '--verbos'", suggestions=("--verbose",)))
+            ```
+        """
         lines = [message]
         if suggestions:
             styled_first = Colors.info(suggestions[0])
@@ -276,18 +314,20 @@ class HelpFormatter:
         enable_agent_flags: bool = False,
         agent_mode: bool | None = None,
     ) -> str:
-        r"""Render complete multi-section ANSI help output for a root `Cli`, `CommandGroup`, or `Command`.
+        r"""Render a complete multi-section `--help` screen for a CLI, command group, or command.
 
         Args:
-            prog (str): Program or command path name.
-            description (str | None): Header description block.
-            epilog (str | None): Footer epilog block.
-            scan_plan (ScanPlan | None): Compiled `ScanPlan` for this command level, if any.
-            subcommands (Sequence[tuple[str, Sequence[str], str]]): Tuple of `(name, aliases, summary)` rows.
-            subcommands_title (str): Section heading for subcommands.
-            has_version (bool): Whether `-v` / `--version` is registered.
-            enable_agent_flags (bool): Whether `🤖 Agent options` are registered.
-            agent_mode (bool | None): Explicit agent-mode flag overriding environment detection when provided.
+            prog (str): Program or command path shown in the usage line.
+            description (str | None): Introductory summary displayed under the usage line.
+            epilog (str | None): Closing notes or examples shown at the bottom.
+            scan_plan (ScanPlan | None): Compiled [`ScanPlan`][clio.parser.ScanPlan] providing
+                positional arguments and options for this command.
+            subcommands (Sequence[tuple[str, Sequence[str], str]]): Child command rows as
+                `(name, aliases, summary)` tuples.
+            subcommands_title (str): Section heading for the subcommands table.
+            has_version (bool): Include `-v` / `--version` in the global options section.
+            enable_agent_flags (bool): Include the `🤖 Agent options` section.
+            agent_mode (bool | None): Override `CLIO_AGENT` compact-layout detection.
 
         Returns:
             str: Complete formatted help text ending with a newline.

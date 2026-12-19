@@ -1,4 +1,4 @@
-r"""Stateless `annotationlib`-powered signature, docstring, and `@dataclass` introspection (`DocstringParser`)."""
+r"""Signature, type-hint, docstring, and `@dataclass` inspection helpers (`DocstringParser`, `DocstringSpec`, `CompiledSpecs`, `DataclassTree`)."""
 
 import annotationlib
 import dataclasses
@@ -17,7 +17,42 @@ from clio.arg import Arg, ParameterSpec
 
 @dataclass(frozen=True, slots=True)
 class DataclassTree:
-    r"""Immutable blueprint of an unpacked `@dataclass` with disambiguated CLI parameter names."""
+    r"""Blueprint describing how a `@dataclass` parameter maps to flattened command-line flags.
+
+    When a command accepts a `@dataclass` (including nested `@dataclass` fields), `clio`
+    turns its fields into individual CLI flags and stores the mapping in a `DataclassTree`
+    so the original dataclass objects can be rebuilt at run time.
+
+    Attributes:
+        param_name (str): Parameter or field name on the target callable or parent dataclass
+            (`""` when this tree describes the root dataclass itself).
+        dc_cls (type[Any]): Target `@dataclass` class to construct when the command runs.
+        field_map (tuple[tuple[str, str], ...]): Pairs of `(dataclass_field, cli_param_name)`
+            for direct fields on `dc_cls`.
+        nested (tuple[DataclassTree, ...]): Child trees for nested `@dataclass` fields.
+        required_fields (tuple[tuple[str, str], ...]): Pairs of `(dataclass_field, cli_flag)`
+            for fields that have no default and must be supplied whenever this dataclass is active.
+        optional_none (bool): Whether the parameter accepts `None` and defaults to `None`, so
+            the dataclass is only constructed if at least one of its flags is provided.
+        is_positional_only (bool): Whether the parameter is positional-only in the callable signature.
+        default_instance (Any): Default `@dataclass` instance to copy and update when provided.
+
+    Examples:
+        ```python
+        from dataclasses import dataclass
+        from clio.docstr import DocstringParser
+
+
+        @dataclass
+        class Server:
+            host: str = "localhost"
+            port: int = 8080
+
+
+        specs, tree = DocstringParser.compile_dataclass(Server)
+        print(tree.field_map)
+        ```
+    """
 
     param_name: str
     dc_cls: type[Any]
@@ -31,7 +66,37 @@ class DataclassTree:
 
 @dataclass(frozen=True, slots=True)
 class CompiledSpecs:
-    r"""Immutable compiled parameter specifications and unpacked `@dataclass` trees for a callable or command."""
+    r"""Complete compiled parameter metadata and unpacked `@dataclass` plans for a callable.
+
+    Attributes:
+        specs (tuple[ParameterSpec, ...]): Final ordered CLI parameter specifications after
+            flattening nested dataclasses and resolving any flag name collisions.
+        pos_params (tuple[str, ...]): Positional-only parameter names in declaration order.
+        kw_params (tuple[str, ...]): Regular positional-or-keyword and keyword-only parameter names.
+        dc_trees (tuple[DataclassTree, ...]): Unpacked trees for `@dataclass` parameters passed
+            into the callable.
+        self_dc_tree (DataclassTree | None): Root `@dataclass` tree when inspecting a callable
+            `@dataclass` class or a method on a `@dataclass`.
+        init_only_names (frozenset[str]): CLI parameter names that only populate the class
+            constructor rather than being forwarded to the method body.
+        skip_init_fields (frozenset[str]): Defaulted constructor fields overridden by a required
+            method parameter of the same name.
+        has_var_kw (bool): Whether the callable accepts arbitrary `**kwargs`.
+        is_async (bool): Whether the callable is an `async def` coroutine function.
+
+    Examples:
+        ```python
+        from clio.docstr import DocstringParser
+
+
+        def resize(width: int, height: int = 100) -> tuple[int, int]:
+            return (width, height)
+
+
+        compiled = DocstringParser.compile_callable(resize)
+        print([spec.flag_name for spec in compiled.specs])
+        ```
+    """
 
     specs: tuple[ParameterSpec, ...] = ()
     pos_params: tuple[str, ...] = ()
@@ -74,13 +139,27 @@ class _PendingDcNode:
 
 @dataclass(frozen=True, slots=True)
 class DocstringSpec:
-    r"""Immutable, cached introspection result for a class or callable.
+    r"""Cached summary of a class or function's docstring text and parameter definitions.
 
     Attributes:
-        description (str): Cleaned multiline prose description with metadata sections stripped.
-        help_text (str): Single-line summary extracted from the first line of `description`.
-        parameters (Mapping[str, str]): Read-only mapping of parameter names to docstring descriptions.
-        specs (tuple[ParameterSpec, ...]): Ordered tuple of introspected parameter specifications.
+        description (str): Full introductory description with `Args:`/`Returns:` sections removed.
+        help_text (str): Short first-line summary shown in subcommand overview tables.
+        parameters (Mapping[str, str]): Read-only map from parameter names to their help text.
+        specs (tuple[ParameterSpec, ...]): Ordered tuple of CLI parameter specifications.
+
+    Examples:
+        ```python
+        from clio.docstr import DocstringParser
+
+
+        def compress(path: str, level: int = 6) -> None:
+            '''Compress a file to gzip format.'''
+
+
+        info = DocstringParser.inspect(compress)
+        print(info.help_text)
+        print([spec.flag_name for spec in info.specs])
+        ```
     """
 
     description: str = ""
@@ -90,7 +169,28 @@ class DocstringSpec:
 
 
 class DocstringParser:
-    r"""Stateless `annotationlib`-powered signature and docstring extractor with class-level caching."""
+    r"""Reads Python signatures, type hints, Google/NumPy docstrings, and `@dataclass` fields.
+
+    Results are cached at the class level so repeated lookups for the same command or function
+    do not re-parse docstrings or re-evaluate type hints. Supports deferred annotations, forward
+    references, `Annotated[T, Arg(...)]` metadata, and recursive `@dataclass` flag unpacking.
+
+    Examples:
+        ```python
+        from clio.docstr import DocstringParser
+
+
+        def greet(name: str, loud: bool = False) -> str:
+            '''Say hello to someone.'''
+            msg = f"Hello, {name}!"
+            return msg.upper() if loud else msg
+
+
+        spec = DocstringParser.inspect(greet)
+        print(spec.help_text)
+        print([p.flag_name for p in spec.specs])
+        ```
+    """
 
     _CACHE: ClassVar[dict[Any, dict[str, str]]] = {}
     _DESC_CACHE: ClassVar[dict[Any, tuple[str, str]]] = {}
@@ -125,7 +225,7 @@ class DocstringParser:
 
     @classmethod
     def clear_cache(cls) -> None:
-        r"""Clear all cached docstring and `annotationlib` parameter specifications."""
+        r"""Clear all cached docstrings, signatures, and compiled parameter specifications."""
         cls._CACHE.clear()
         cls._DESC_CACHE.clear()
         cls._SPEC_CACHE.clear()
@@ -169,14 +269,17 @@ class DocstringParser:
         *,
         owner: type[Any] | None = None,
     ) -> dict[str, Any]:
-        r"""Resolve annotations on `target` using Python 3.14 `annotationlib` with `Format.FORWARDREF`.
+        r"""Read and evaluate type annotations on a function, method, or class safely.
+
+        Unresolved forward references are preserved rather than raising `NameError`, so
+        commands with stringified or circular type hints can still be inspected cleanly.
 
         Args:
-            target (Any): Function, method, or class to inspect.
-            owner (type[Any] | None): Owning class context for resolving `ForwardRef` instances.
+            target (Any): Function, method, or class whose type hints should be read.
+            owner (type[Any] | None): Enclosing class used when resolving forward references.
 
         Returns:
-            dict[str, Any]: Mapping of parameter/attribute names to resolved annotations or `ForwardRef`s.
+            dict[str, Any]: Map of parameter or attribute names to resolved types (or forward references).
         """
         raw_fn = target.__func__ if inspect.ismethod(target) else target
         fn = raw_fn if isinstance(raw_fn, type) else inspect.unwrap(raw_fn)
@@ -210,7 +313,15 @@ class DocstringParser:
         *,
         owner: Any = None,
     ) -> tuple[Signature, dict[str, Any]]:
-        r"""Return and cache `(Signature, resolved_annotations)` for `callable_obj` in a single `annotationlib` pass."""
+        r"""Inspect and cache a callable's signature and resolved type hints in one pass.
+
+        Args:
+            callable_obj (Callable[..., Any]): Function or method to inspect.
+            owner (Any): Optional enclosing class context for resolving forward references.
+
+        Returns:
+            tuple[Signature, dict[str, Any]]: A `(signature, type_hints)` tuple.
+        """
         raw_fn = callable_obj.__func__ if inspect.ismethod(callable_obj) else callable_obj
         fn = inspect.unwrap(raw_fn)
         eval_owner: Any = owner
@@ -283,13 +394,16 @@ class DocstringParser:
 
     @classmethod
     def parse_description(cls, target: Any) -> tuple[str, str]:
-        r"""Extract and cache cleaned description and short summary help text from a class or callable.
+        r"""Extract and cache the description body and one-line summary from a docstring.
+
+        Strips structured sections (`Args:`, `Parameters:`, `Returns:`, `Examples:`, etc.)
+        so help text stays clean and readable.
 
         Args:
-            target (Any): Class, module, or callable to extract documentation from.
+            target (Any): Class, module, or callable whose docstring should be read.
 
         Returns:
-            tuple[str, str]: A `(description, help_text)` tuple.
+            tuple[str, str]: A `(description, help_text)` pair where `help_text` is the first line.
         """
         key = cls._cache_key(target)
         if key is not None and (cached := cls._DESC_CACHE.get(key)) is not None:
@@ -309,13 +423,29 @@ class DocstringParser:
 
     @classmethod
     def parse_parameters(cls, target_cls: type[Any] | Callable[..., Any]) -> dict[str, str]:
-        r"""Parse and cache parameter descriptions from a class (and its MRO) or callable.
+        r"""Extract and cache per-parameter help text from Google- or NumPy-style docstrings.
+
+        Searches the target's docstring (and parent classes for subclasses) for `Args:`,
+        `Parameters:`, and `Attributes:` entries.
 
         Args:
-            target_cls (type[Any] | Callable[..., Any]): Target class or callable to inspect.
+            target_cls (type[Any] | Callable[..., Any]): Class or callable to inspect.
 
         Returns:
-            dict[str, str]: Mapping of parameter names to their cleaned help strings.
+            dict[str, str]: Map of parameter names to cleaned help descriptions.
+
+        Examples:
+            ```python
+            from clio.docstr import DocstringParser
+
+
+            def copy(src: str, dst: str) -> None:
+                '''Copy a file.'''
+
+
+            copy.__doc__ = "Copy a file.\n\nArgs:\n    src: Source file path.\n    dst: Destination file path.\n"
+            print(DocstringParser.parse_parameters(copy))
+            ```
         """
         key = cls._cache_key(target_cls)
         if key is not None and (cached := cls._CACHE.get(key)) is not None:
@@ -365,11 +495,19 @@ class DocstringParser:
         *,
         _seen: frozenset[type[Any]] = frozenset(),
     ) -> bool:
-        r"""Return `True` when a `@dataclass` parameter should auto-flatten into CLI flags.
+        r"""Check whether a `@dataclass` type can be unpacked automatically into CLI flags.
 
-        A `@dataclass` is flattenable iff it has at least one CLI-coercible `init=True` field
-        and every required `init=True` field is itself CLI-coercible (scalar, collection,
-        `Arg(parser=...)`, or nested flattenable `@dataclass`).
+        A `@dataclass` is unpackable when it has at least one CLI-supported constructor field
+        and every required constructor field can be parsed from CLI arguments (a basic scalar,
+        collection, custom `Arg(parser=...)`, or another unpackable `@dataclass`).
+
+        Args:
+            dc_cls (Any): Candidate type to check.
+            _seen (frozenset[type[Any]]): Internal set of already-visited classes used to guard
+                against recursive type cycles.
+
+        Returns:
+            bool: `True` when `dc_cls` should be flattened into CLI flags automatically.
         """
         if not isinstance(dc_cls, type) or not dataclasses.is_dataclass(dc_cls) or dc_cls in _seen:
             return False
@@ -803,7 +941,39 @@ class DocstringParser:
         only_coercible: bool = False,
         is_root_dc: bool = True,
     ) -> tuple[tuple[ParameterSpec, ...], DataclassTree]:
-        r"""Compile a standalone `@dataclass` into disambiguated `ParameterSpec`s and a `DataclassTree`."""
+        r"""Turn a `@dataclass` class into CLI parameter specifications and a reconstruction tree.
+
+        Nested `@dataclass` fields are unpacked recursively, and any overlapping field names
+        automatically receive minimal prefixes so flags stay unique.
+
+        Args:
+            dc_cls (type[Any]): Target `@dataclass` class to compile.
+            default_instance (Any): Optional pre-built instance whose field values override
+                class defaults.
+            only_coercible (bool): Skip optional fields whose types cannot be parsed from CLI strings.
+            is_root_dc (bool): Treat top-level required fields as positional arguments unless
+                overridden via `Arg(positional=False)`.
+
+        Returns:
+            tuple[tuple[ParameterSpec, ...], DataclassTree]: Ordered parameter specifications and
+                the matching [`DataclassTree`][clio.docstr.DataclassTree].
+
+        Examples:
+            ```python
+            from dataclasses import dataclass
+            from clio.docstr import DocstringParser
+
+
+            @dataclass
+            class BuildOpts:
+                target: str
+                jobs: int = 4
+
+
+            specs, tree = DocstringParser.compile_dataclass(BuildOpts)
+            print([(s.name, s.flag_name) for s in specs])
+            ```
+        """
         node, leaves = cls._unpack_dataclass(
             dc_cls,
             default_instance=default_instance,
@@ -824,7 +994,21 @@ class DocstringParser:
         doc_source: Any = None,
         self_dc_cls: type[Any] | None = None,
     ) -> CompiledSpecs:
-        r"""Compile a callable (optionally fused with `self_dc_cls`) into disambiguated specs and `@dataclass` trees."""
+        r"""Compile a function or method into CLI parameter specifications and `@dataclass` trees.
+
+        When `self_dc_cls` is provided, constructor fields on `self_dc_cls` are fused with the
+        callable's own parameters and any colliding flag names are disambiguated together.
+
+        Args:
+            callable_obj (Callable[..., Any]): Function or method to compile.
+            owner (Any): Optional enclosing class context for resolving forward references.
+            doc_source (Any): Object to read docstrings from (defaults to `callable_obj`).
+            self_dc_cls (type[Any] | None): Optional `@dataclass` class whose fields should be
+                fused with `callable_obj`'s parameters.
+
+        Returns:
+            CompiledSpecs: Unified parameter specifications and dataclass blueprints.
+        """
         call_leaves, call_dc_nodes, pos_params, kw_params, has_var_kw, is_async = cls._extract_callable_entries(
             callable_obj,
             owner=owner,
@@ -894,7 +1078,19 @@ class DocstringParser:
         owner_cls: type[Any],
         raw_method: Callable[..., Any],
     ) -> tuple[CompiledSpecs, CompiledSpecs | None]:
-        r"""Compile fused constructor (`@dataclass` or `__init__`) and unbound method specifications in one pass."""
+        r"""Compile a class constructor (`@dataclass` or `__init__`) together with an instance method.
+
+        Produces a unified CLI flag list covering both instance creation and method invocation.
+
+        Args:
+            owner_cls (type[Any]): Class that defines `raw_method`.
+            raw_method (Callable[..., Any]): Unbound method function retrieved from `owner_cls`.
+
+        Returns:
+            tuple[CompiledSpecs, CompiledSpecs | None]: A `(method_compiled, init_compiled)` pair.
+                `init_compiled` is `None` when `owner_cls` is a `@dataclass` (handled via
+                `self_dc_tree`) or defines no custom `__init__`.
+        """
         if dataclasses.is_dataclass(owner_cls):
             return (
                 cls.compile_callable(
@@ -974,7 +1170,16 @@ class DocstringParser:
         owner: Any = None,
         doc_source: Any = None,
     ) -> list[ParameterSpec]:
-        r"""Introspect a single callable's signature into ordered, disambiguated `ParameterSpec` items."""
+        r"""Extract ordered CLI parameter specifications for a single function or method.
+
+        Args:
+            callable_obj (Callable[..., Any]): Function or method to inspect.
+            owner (Any): Optional enclosing class context for resolving forward references.
+            doc_source (Any): Object to read parameter docstrings from (defaults to `callable_obj`).
+
+        Returns:
+            list[ParameterSpec]: Ordered list of compiled parameter specifications.
+        """
         return list(cls.compile_callable(callable_obj, owner=owner, doc_source=doc_source).specs)
 
     @classmethod
@@ -992,20 +1197,32 @@ class DocstringParser:
 
     @classmethod
     def has_custom_call(cls, target: type[Any]) -> bool:
-        r"""Return `True` when `target` defines a non-abstract `__call__` outside ignored base classes."""
+        r"""Check whether a class defines a concrete `__call__` method.
+
+        Ignores abstract base declarations such as `Command.__call__`.
+
+        Args:
+            target (type[Any]): Class to check.
+
+        Returns:
+            bool: `True` when `target` implements a callable, non-abstract `__call__`.
+        """
         if not any("__call__" in b.__dict__ and not cls._is_ignored_base(b) for b in target.__mro__):
             return False
         return not getattr(target.__call__, "__isabstractmethod__", False)
 
     @classmethod
     def get_parameter_specs(cls, target: type[Any] | Callable[..., Any]) -> list[ParameterSpec]:
-        r"""Introspect and cache signature, `annotationlib` annotations, defaults, and docstrings into `ParameterSpec` items.
+        r"""Extract and cache CLI parameter specifications for a class, `@dataclass`, or callable.
+
+        Combines function signatures, type hints, `Annotated[T, Arg(...)]` metadata, default
+        values, and parsed docstrings into ordered [`ParameterSpec`][clio.arg.ParameterSpec] items.
 
         Args:
-            target (type[Any] | Callable[..., Any]): Class or callable to introspect.
+            target (type[Any] | Callable[..., Any]): Class, `@dataclass`, function, or method to inspect.
 
         Returns:
-            list[ParameterSpec]: Ordered list of introspected parameter specifications.
+            list[ParameterSpec]: Ordered list of parameter specifications.
         """
         key = cls._cache_key(target)
         if key is not None and (cached := cls._SPEC_CACHE.get(key)) is not None:
@@ -1053,13 +1270,26 @@ class DocstringParser:
 
     @classmethod
     def inspect(cls, target: type[Any] | Callable[..., Any]) -> DocstringSpec:
-        r"""Compile and cache a complete, immutable `DocstringSpec` for a class or callable.
+        r"""Build and cache a complete [`DocstringSpec`][clio.docstr.DocstringSpec] for a class or callable.
 
         Args:
-            target (type[Any] | Callable[..., Any]): Class or callable to inspect.
+            target (type[Any] | Callable[..., Any]): Class, `@dataclass`, function, or method to inspect.
 
         Returns:
-            DocstringSpec: Frozen specification with description, help text, parameter docs, and specs.
+            DocstringSpec: Cached description, summary line, parameter help map, and parameter specs.
+
+        Examples:
+            ```python
+            from clio.docstr import DocstringParser
+
+
+            def fetch(url: str, timeout: float = 5.0) -> None:
+                '''Download a URL with a configurable timeout.'''
+
+
+            spec = DocstringParser.inspect(fetch)
+            print(spec.help_text, len(spec.specs))
+            ```
         """
         key = cls._cache_key(target)
         if key is not None and (cached := cls._DOC_SPEC_CACHE.get(key)) is not None:

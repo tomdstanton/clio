@@ -1,4 +1,4 @@
-r"""Zero-dependency sync, async, and decorator terminal spinner (`Spinner`, `SpinnerConfig`)."""
+r"""Terminal progress spinner (`Spinner`, `SpinnerConfig`) supporting `with`, `async with`, and `@Spinner(...)`."""
 
 import functools
 import inspect
@@ -17,14 +17,29 @@ from clio.color import Colors, Style
 
 @dataclass(frozen=True, slots=True)
 class SpinnerConfig:
-    r"""Immutable visual and timing specification for a terminal [`Spinner`][clio.spinner.Spinner].
+    r"""Visual settings for a terminal [`Spinner`][clio.spinner.Spinner].
 
     Attributes:
-        frames (tuple[str, ...]): Ordered sequence of animation glyph frames.
-        interval (float): Frame refresh interval in seconds.
-        success_symbol (str): Glyph rendered upon successful completion.
-        error_symbol (str): Glyph rendered when an exception or explicit failure occurs.
-        style (Style): ANSI style applied to active animation frames.
+        frames (tuple[str, ...]): Animation frames cycled in order while the spinner is running.
+        interval (float): Delay between animation frames in seconds (defaults to `0.08`).
+        success_symbol (str): Symbol printed when the block succeeds (defaults to `"✔"`).
+        error_symbol (str): Symbol printed when an exception or `fail()` occurs (defaults to `"✖"`).
+        style (Style): Terminal color/style applied to active animation frames.
+
+    Examples:
+        ```python
+        from clio.color import Colors, Style
+        from clio.spinner import Spinner, SpinnerConfig
+
+        ascii_cfg = SpinnerConfig(
+            frames=("-", "\\", "|", "/"),
+            success_symbol="[OK]",
+            error_symbol="[ERR]",
+            style=Style(fg=Colors.GREEN, bold=True),
+        )
+        with Spinner("Indexing files", config=ascii_cfg):
+            ...
+        ```
     """
 
     DEFAULT_STYLE: ClassVar[Style] = Style(fg=Colors.CYAN, bold=True)
@@ -41,15 +56,34 @@ SpinnerConfig.DEFAULT = SpinnerConfig()
 
 
 class Spinner:
-    r"""Zero-dependency sync, async, and decorator terminal spinner with automatic agent/TTY adaptation.
+    r"""Terminal activity spinner that works with `with`, `async with`, and `@Spinner(...)`.
 
-    Supports synchronous context management (`with Spinner("..."):`), asynchronous context
-    management (`async with Spinner("..."):`), and direct sync/async function decoration
-    (`@Spinner("...")`) using a lightweight `threading.Event` daemon timer.
+    Runs a lightweight background daemon thread while active, hides/restores the cursor
+    safely, and prints a final status line with elapsed time when finished. Automatically
+    disables animation when output is piped, when `CLIO_AGENT=1` is set, or during `--json`
+    runs (recording a single clean status message instead).
 
-    Automatically disables carriage-return (`\r`) and cursor-hide animations when `CLIO_AGENT=1`
-    is set, when the output stream is not an interactive TTY, or when `--json` capture
-    is active.
+    Examples:
+        Context manager with live status updates:
+
+        ```python
+        from clio.spinner import Spinner
+
+        with Spinner("Downloading archive") as sp:
+            sp.update("Extracting files")
+            sp.succeed("Archive ready")
+        ```
+
+        Function decorator (works on both sync and `async def` functions):
+
+        ```python
+        from clio.spinner import Spinner
+
+
+        @Spinner("Running analysis")
+        def analyze(path: str) -> str:
+            return path
+        ```
     """
 
     __slots__ = (
@@ -164,7 +198,11 @@ class Spinner:
         return f" ({elapsed_s:.2f}s)"
 
     def __enter__(self) -> Self:
-        r"""Start the spinner context."""
+        r"""Start the spinner animation (if interactive) and return this spinner instance.
+
+        Returns:
+            Self: Active spinner for calling `update()`, `succeed()`, or `fail()`.
+        """
         self._start_ns = time.perf_counter_ns()
         self._stop_event.clear()
         self._explicit_outcome = None
@@ -189,7 +227,7 @@ class Spinner:
         exc_val: BaseException | None,
         exc_tb: types.TracebackType | None,
     ) -> None:
-        r"""Stop the spinner, restore terminal state, and emit final status."""
+        r"""Stop the spinner, restore the terminal cursor, and print the final status line."""
         stream = self._resolve_stream()
         try:
             if self._interactive:
@@ -241,17 +279,16 @@ class Spinner:
         self.__exit__(exc_type, exc_val, exc_tb)
 
     def __call__[**P, R](self, fn: Callable[P, R]) -> Callable[P, R]:
-        r"""Decorate a synchronous or asynchronous callable with a fresh per-call `Spinner`.
+        r"""Wrap a synchronous or `async` function so each call runs inside a fresh `Spinner`.
 
-        Preserves `__wrapped__` via `functools.wraps` so `annotationlib` and
-        [`DocstringParser`][clio.docstr.DocstringParser] continue to introspect the
-        underlying signature cleanly.
+        Preserves the wrapped function's signature and type annotations via `functools.wraps`
+        so `clio` can still turn the decorated function directly into a CLI command.
 
         Args:
-            fn (Callable[P, R]): Target sync or `async def` callable to wrap.
+            fn (Callable[P, R]): Synchronous or `async def` function to decorate.
 
         Returns:
-            Callable[P, R]: Type-preserving wrapped callable.
+            Callable[P, R]: Wrapped function with the same call signature as `fn`.
         """
         message = self._message
         config = self._config

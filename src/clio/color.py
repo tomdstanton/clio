@@ -1,4 +1,4 @@
-r"""ANSI terminal styling, composable `Style` prefixes, `BoxStyle` glyphs, and `Colors` helpers."""
+r"""Terminal colors, composable text styles (`Style`), border presets (`BoxStyle`), and layout helpers (`Colors`)."""
 
 import os
 import re
@@ -11,23 +11,32 @@ from typing import ClassVar, Literal, Self
 
 @dataclass(frozen=True, slots=True)
 class Style:
-    r"""Immutable, composable ANSI style specification with pre-compiled escape prefix.
+    r"""Reusable terminal text style that combines colors and text modifiers like bold or underline.
 
-    Pre-computes the combined ANSI escape sequence at construction time so repeated
-    application via `style(text)` requires zero list building or string joining.
+    Builds the combined escape prefix once at creation time so calling `style("text")` is
+    fast even inside loops. Two styles can be combined with the `|` operator.
 
     Attributes:
-        fg (str): Foreground ANSI escape sequence.
-        bg (str): Background ANSI escape sequence.
-        bold (bool): Apply bold modifier.
-        dim (bool): Apply dim/faint modifier.
-        italic (bool): Apply italic modifier.
-        underline (bool): Apply underline modifier.
-        blink (bool): Apply blink modifier.
-        reverse (bool): Apply reverse video modifier.
-        hidden (bool): Apply hidden text modifier.
-        strikethrough (bool): Apply strikethrough modifier.
-        prefix (str): Pre-compiled combined ANSI prefix sequence.
+        fg (str): Foreground ANSI color code (for example `Colors.CYAN`).
+        bg (str): Background ANSI color code (for example `Colors.BG_BLUE`).
+        bold (bool): Make text bold.
+        dim (bool): Make text fainter/dimmer.
+        italic (bool): Italicize text.
+        underline (bool): Underline text.
+        blink (bool): Blink text where supported by the terminal.
+        reverse (bool): Swap foreground and background colors.
+        hidden (bool): Hide text (useful for secrets).
+        strikethrough (bool): Strike a line through text.
+        prefix (str): Pre-built ANSI escape prefix applied before text.
+
+    Examples:
+        ```python
+        from clio.color import Colors, Style
+
+        heading = Style(fg=Colors.CYAN, bold=True)
+        accent = heading | Style(underline=True)
+        print(accent("Build Summary"))
+        ```
     """
 
     fg: str = ""
@@ -105,15 +114,25 @@ class Style:
 
 @dataclass(frozen=True, slots=True)
 class BoxStyle:
-    r"""Immutable border glyph specification for terminal panels rendered by [`Colors.box`][clio.color.Colors.box].
+    r"""Border characters used to draw framed panels with [`Colors.box`][clio.color.Colors.box].
+
+    Includes built-in presets `BoxStyle.ROUNDED`, `BoxStyle.SQUARE`, `BoxStyle.HEAVY`,
+    `BoxStyle.DOUBLE`, and `BoxStyle.ASCII`.
 
     Attributes:
         top_left (str): Top-left corner character.
         top_right (str): Top-right corner character.
         bottom_left (str): Bottom-left corner character.
         bottom_right (str): Bottom-right corner character.
-        horizontal (str): Horizontal top/bottom border character.
-        vertical (str): Vertical left/right border character.
+        horizontal (str): Top and bottom line character.
+        vertical (str): Left and right side line character.
+
+    Examples:
+        ```python
+        from clio.color import BoxStyle, Colors
+
+        print(Colors.box("All checks passed.", title="Status", box_style=BoxStyle.ROUNDED))
+        ```
     """
 
     top_left: str = "╭"
@@ -138,23 +157,32 @@ BoxStyle.ASCII = BoxStyle("+", "+", "+", "+", "-", "|")
 
 
 class Colors:
-    r"""Namespace for ANSI terminal color escape sequences and styling helpers.
+    r"""Static namespace of terminal color constants, styling helpers, ANSI-safe wrapping, and boxes.
 
-    Provides constants, 256-color/TrueColor builders, and ergonomic helper methods
-    for terminal text formatting. This class is designed as a pure namespace and
-    cannot be instantiated.
+    Automatically detects whether the current terminal supports color (respecting `NO_COLOR`,
+    `FORCE_COLOR`, `CLICOLOR_FORCE`, `TERM=dumb`, and whether `stdout` is interactive) and
+    stores the result in `Colors.ENABLED`.
 
     Attributes:
-        ENABLED (bool): Flag indicating whether ANSI color output is active.
-        RESET (str): ANSI reset escape sequence.
-        BOLD (str): ANSI bold text formatting sequence.
-        DIM (str): ANSI dim/faint text formatting sequence.
-        ITALIC (str): ANSI italic text formatting sequence.
-        UNDERLINE (str): ANSI underline text formatting sequence.
-        BLINK (str): ANSI blink text formatting sequence.
-        REVERSE (str): ANSI reverse/invert video formatting sequence.
-        HIDDEN (str): ANSI hidden/concealed text formatting sequence.
-        STRIKETHROUGH (str): ANSI strikethrough text formatting sequence.
+        ENABLED (bool): Whether ANSI color codes are currently emitted by styling helpers.
+        RESET (str): Reset all active colors and text modifiers.
+        BOLD (str): Bold text sequence.
+        DIM (str): Dim/faint text sequence.
+        ITALIC (str): Italic text sequence.
+        UNDERLINE (str): Underlined text sequence.
+        BLINK (str): Blinking text sequence.
+        REVERSE (str): Swapped foreground/background sequence.
+        HIDDEN (str): Hidden text sequence.
+        STRIKETHROUGH (str): Strikethrough text sequence.
+
+    Examples:
+        ```python
+        from clio.color import Colors
+
+        print(Colors.success("Done!"))
+        print(Colors.style("Warning", fg=Colors.hex("#ff9900"), bold=True))
+        print(Colors.box("Ready to deploy.", title="Info"))
+        ```
     """
 
     ENABLED: ClassVar[bool]
@@ -309,6 +337,13 @@ class Colors:
 
         Returns:
             str: Styled text string, or original text if ANSI color is disabled.
+
+        Examples:
+            ```python
+            from clio.color import Colors
+
+            banner = Colors.style("Deploying", fg=Colors.CYAN, bold=True)
+            ```
         """
         if not cls.ENABLED or not text:
             return text
@@ -408,6 +443,14 @@ class Colors:
 
         Raises:
             ValueError: If `hex_color` is not a valid 3- or 6-character hex string.
+
+        Examples:
+            ```python
+            from clio.color import Colors
+
+            orange = Colors.hex("#ff6600")
+            print(Colors.wrap("Notice", orange, Colors.BOLD))
+            ```
         """
         cleaned = hex_color.strip().lstrip("#")
         if len(cleaned) == 3:
@@ -520,7 +563,14 @@ class Colors:
             width (int): Maximum terminal display columns per wrapped line.
 
         Returns:
-            list[str]: Wrapped lines, each with `display_width(line) <= max(1, width)`.
+            list[str]: Wrapped lines, each fitting within `max(1, width)` terminal columns.
+
+        Examples:
+            ```python
+            from clio.color import Colors
+
+            lines = Colors.wrap_ansi(Colors.cyan("A long colored status message"), width=15)
+            ```
         """
         max_w = max(1, width)
         raw_paragraphs = text.splitlines() if text else [""]
@@ -610,6 +660,13 @@ class Colors:
 
         Returns:
             str: Framed multi-line panel string (without a trailing newline).
+
+        Examples:
+            ```python
+            from clio.color import BoxStyle, Colors
+
+            panel = Colors.box(["Line 1", "Line 2"], title="Summary", box_style=BoxStyle.ROUNDED)
+            ```
         """
         raw_lines = (content.splitlines() or [""]) if isinstance(content, str) else (list(content) or [""])
         pad = max(0, padding)
@@ -674,98 +731,240 @@ class Colors:
     # --- Ergonomic Style & Color Helpers ---
     @classmethod
     def bold(cls, text: str) -> str:
-        r"""Format text in bold."""
+        r"""Format text in bold.
+
+        Args:
+            text (str): Text to style.
+
+        Returns:
+            str: Bold-styled text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD)
 
     @classmethod
     def dim(cls, text: str) -> str:
-        r"""Format text in dim/faint style."""
+        r"""Format text in dim/faint style.
+
+        Args:
+            text (str): Text to style.
+
+        Returns:
+            str: Dim-styled text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.DIM)
 
     @classmethod
     def italic(cls, text: str) -> str:
-        r"""Format text in italics."""
+        r"""Format text in italics.
+
+        Args:
+            text (str): Text to style.
+
+        Returns:
+            str: Italic-styled text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.ITALIC)
 
     @classmethod
     def underline(cls, text: str) -> str:
-        r"""Format text with underline."""
+        r"""Format text with an underline.
+
+        Args:
+            text (str): Text to style.
+
+        Returns:
+            str: Underlined text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.UNDERLINE)
 
     @classmethod
     def strikethrough(cls, text: str) -> str:
-        r"""Format text with strikethrough."""
+        r"""Format text with a strikethrough line.
+
+        Args:
+            text (str): Text to style.
+
+        Returns:
+            str: Strikethrough text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.STRIKETHROUGH)
 
     @classmethod
     def black(cls, text: str, *, bold: bool = False) -> str:
-        r"""Format text in black (or bold black)."""
+        r"""Format text in black (optionally bold).
+
+        Args:
+            text (str): Text to style.
+            bold (bool): Apply bold weight in addition to the color.
+
+        Returns:
+            str: Colored text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_BLACK if bold else cls.BLACK)
 
     @classmethod
     def red(cls, text: str, *, bold: bool = False) -> str:
-        r"""Format text in red (or bold red)."""
+        r"""Format text in red (optionally bold).
+
+        Args:
+            text (str): Text to style.
+            bold (bool): Apply bold weight in addition to the color.
+
+        Returns:
+            str: Colored text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_RED if bold else cls.RED)
 
     @classmethod
     def green(cls, text: str, *, bold: bool = False) -> str:
-        r"""Format text in green (or bold green)."""
+        r"""Format text in green (optionally bold).
+
+        Args:
+            text (str): Text to style.
+            bold (bool): Apply bold weight in addition to the color.
+
+        Returns:
+            str: Colored text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_GREEN if bold else cls.GREEN)
 
     @classmethod
     def yellow(cls, text: str, *, bold: bool = False) -> str:
-        r"""Format text in yellow (or bold yellow)."""
+        r"""Format text in yellow (optionally bold).
+
+        Args:
+            text (str): Text to style.
+            bold (bool): Apply bold weight in addition to the color.
+
+        Returns:
+            str: Colored text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_YELLOW if bold else cls.YELLOW)
 
     @classmethod
     def blue(cls, text: str, *, bold: bool = False) -> str:
-        r"""Format text in blue (or bold blue)."""
+        r"""Format text in blue (optionally bold).
+
+        Args:
+            text (str): Text to style.
+            bold (bool): Apply bold weight in addition to the color.
+
+        Returns:
+            str: Colored text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_BLUE if bold else cls.BLUE)
 
     @classmethod
     def magenta(cls, text: str, *, bold: bool = False) -> str:
-        r"""Format text in magenta (or bold magenta)."""
+        r"""Format text in magenta (optionally bold).
+
+        Args:
+            text (str): Text to style.
+            bold (bool): Apply bold weight in addition to the color.
+
+        Returns:
+            str: Colored text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_MAGENTA if bold else cls.MAGENTA)
 
     @classmethod
     def cyan(cls, text: str, *, bold: bool = False) -> str:
-        r"""Format text in cyan (or bold cyan)."""
+        r"""Format text in cyan (optionally bold).
+
+        Args:
+            text (str): Text to style.
+            bold (bool): Apply bold weight in addition to the color.
+
+        Returns:
+            str: Colored text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_CYAN if bold else cls.CYAN)
 
     @classmethod
     def white(cls, text: str, *, bold: bool = False) -> str:
-        r"""Format text in white (or bold white)."""
+        r"""Format text in white (optionally bold).
+
+        Args:
+            text (str): Text to style.
+            bold (bool): Apply bold weight in addition to the color.
+
+        Returns:
+            str: Colored text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_WHITE if bold else cls.WHITE)
 
     @classmethod
     def gray(cls, text: str, *, bold: bool = False) -> str:
-        r"""Format text in gray/bright black."""
+        r"""Format text in gray (optionally bold).
+
+        Args:
+            text (str): Text to style.
+            bold (bool): Apply bold weight in addition to the color.
+
+        Returns:
+            str: Colored text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD, cls.GRAY) if bold else cls.wrap(text, cls.GRAY)
 
     # --- Semantic CLI Presets ---
     @classmethod
     def success(cls, text: str) -> str:
-        r"""Format text with semantic success styling (bold green)."""
+        r"""Format text in bold green for success messages.
+
+        Args:
+            text (str): Message text to style.
+
+        Returns:
+            str: Styled text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_GREEN)
 
     @classmethod
     def warning(cls, text: str) -> str:
-        r"""Format text with semantic warning styling (bold yellow)."""
+        r"""Format text in bold yellow for warnings.
+
+        Args:
+            text (str): Message text to style.
+
+        Returns:
+            str: Styled text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_YELLOW)
 
     @classmethod
     def error(cls, text: str) -> str:
-        r"""Format text with semantic error styling (bold red)."""
+        r"""Format text in bold red for errors.
+
+        Args:
+            text (str): Message text to style.
+
+        Returns:
+            str: Styled text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_RED)
 
     @classmethod
     def info(cls, text: str) -> str:
-        r"""Format text with semantic informational styling (bold cyan)."""
+        r"""Format text in bold cyan for informational highlights.
+
+        Args:
+            text (str): Message text to style.
+
+        Returns:
+            str: Styled text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.BOLD_CYAN)
 
     @classmethod
     def muted(cls, text: str) -> str:
-        r"""Format text with semantic muted styling (dim)."""
+        r"""Format text in dim style for secondary hints and metadata.
+
+        Args:
+            text (str): Message text to style.
+
+        Returns:
+            str: Styled text (or `text` unchanged when colors are disabled).
+        """
         return cls.wrap(text, cls.DIM)
 
 

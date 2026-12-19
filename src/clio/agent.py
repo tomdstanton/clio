@@ -1,4 +1,4 @@
-r"""Binary UTF-8 stream I/O (`StreamIO`) and structured agent execution envelopes (`AgentResult`, `AgentMessage`, `AgentErrorSpec`)."""
+r"""Binary-first UTF-8 stream writing (`StreamIO`) and structured `--json` / `--dry-run` response envelopes (`AgentResult`, `AgentMessage`, `AgentErrorSpec`)."""
 
 import base64
 import dataclasses
@@ -22,19 +22,26 @@ type PipeStreamName = Literal["stdin", "stdout"]
 
 @dataclass(frozen=True, slots=True)
 class AgentMessage:
-    r"""Immutable diagnostic or output message captured during agent command execution.
+    r"""A single captured log, status, or stream message recorded during a `--json` run.
 
     Attributes:
-        level (str): Message channel or severity (`"info"`, `"success"`, `"warn"`,
-            `"error"`, `"section"`, `"stdout"`, `"stderr"`).
-        text (str): Cleaned text content of the message.
+        level (str): Source channel or severity (such as `"info"`, `"error"`, `"stdout"`, or `"stderr"`).
+        text (str): Plain message text with terminal color codes removed.
+
+    Examples:
+        ```python
+        from clio.agent import AgentMessage
+
+        msg = AgentMessage(level="info", text="Loaded 42 records.")
+        assert msg.to_dict() == {"level": "info", "text": "Loaded 42 records."}
+        ```
     """
 
     level: str
     text: str
 
     def to_dict(self) -> dict[str, str]:
-        r"""Serialize message into a plain dictionary.
+        r"""Convert this message to a plain dictionary.
 
         Returns:
             dict[str, str]: Dictionary with `"level"` and `"text"` keys.
@@ -44,13 +51,21 @@ class AgentMessage:
 
 @dataclass(frozen=True, slots=True)
 class AgentErrorSpec:
-    r"""Immutable structured error payload for agent and `--json` execution modes.
+    r"""Structured error details embedded inside a failed [`AgentResult`][clio.agent.AgentResult].
 
     Attributes:
-        message (str): Human- and machine-readable error description.
-        exit_code (int): Process exit status code associated with the error.
-        usage (str | None): Compact CLI usage synopsis when triggered by a parser error.
-        suggestions (tuple[str, ...]): Fuzzy-matched flag or choice suggestions, if any.
+        message (str): Clear error description.
+        exit_code (int): Non-zero exit status code for this failure.
+        usage (str | None): Short `usage:` line when the error came from invalid CLI arguments.
+        suggestions (tuple[str, ...]): Close flag, choice, or subcommand matches for typo recovery.
+
+    Examples:
+        ```python
+        from clio.agent import AgentErrorSpec
+
+        err = AgentErrorSpec(message="Unknown flag '--verbos'", exit_code=2, suggestions=("--verbose",))
+        print(err.to_dict())
+        ```
     """
 
     message: str
@@ -59,10 +74,10 @@ class AgentErrorSpec:
     suggestions: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        r"""Serialize error specification into a JSON-ready dictionary.
+        r"""Convert this error payload into a JSON-ready dictionary.
 
         Returns:
-            dict[str, Any]: Structured error dictionary.
+            dict[str, Any]: Dictionary containing `message`, `exit_code`, and any `usage` or `suggestions`.
         """
         payload: dict[str, Any] = {
             "message": self.message,
@@ -77,16 +92,27 @@ class AgentErrorSpec:
 
 @dataclass(frozen=True, slots=True)
 class AgentResult:
-    r"""Immutable execution envelope emitted by `--json` and `--dry-run`.
+    r"""Structured result envelope emitted by `--json` and `--dry-run` invocations.
+
+    Gives scripts and AI agents a consistent JSON shape containing success status, command
+    name, return value (or dry-run argument preview), captured output messages, and error details.
 
     Attributes:
-        ok (bool): Whether the command or validation succeeded.
-        command (str | None): Resolved command path name (e.g. `"deploy"` or `"branch leafcommand"`).
-        result (Any): Return value of the command callable (serialized for JSON).
-        messages (tuple[AgentMessage, ...]): Captured log/stdout/stderr messages emitted during execution.
-        error (AgentErrorSpec | None): Structured error details when `ok` is `False`.
-        dry_run (bool): Whether execution was skipped via `--dry-run`.
-        arguments (Mapping[str, Any] | None): Resolved `CallPlan` argument bindings when `dry_run` is `True`.
+        ok (bool): `True` if the command or dry-run validation succeeded.
+        command (str | None): Resolved command path (for example `"deploy"` or `"cluster status"`).
+        result (Any): Command return value (automatically converted to JSON-safe types when serialized).
+        messages (tuple[AgentMessage, ...]): Captured stdout, stderr, spinner, and status messages.
+        error (AgentErrorSpec | None): Error details when `ok` is `False`.
+        dry_run (bool): `True` when `--dry-run` validated arguments without running the command.
+        arguments (Mapping[str, Any] | None): Bound Python arguments previewed during a `--dry-run`.
+
+    Examples:
+        ```python
+        from clio.agent import AgentResult
+
+        env = AgentResult(ok=True, command="build", result={"artifacts": 3})
+        raw_bytes = env.to_json()
+        ```
     """
 
     _ACTIVE_MESSAGE_SINK: ClassVar[ContextVar[list[AgentMessage] | None]] = ContextVar(
@@ -119,19 +145,24 @@ class AgentResult:
 
     @classmethod
     def serialize(cls, value: Any) -> Any:
-        r"""Recursively convert arbitrary Python objects into JSON-serializable primitives.
+        r"""Convert common Python objects recursively into JSON-compatible primitives.
 
-        Follows general-purpose Python protocol precedence:
-        primitives (`bool` before `numbers.Integral`/`Real`), `enum.Enum`, `os.PathLike`,
-        `.to_dict()` before generic `@dataclass` field traversal, stdlib collections,
-        `bytes`/`bytearray`/`memoryview` (UTF-8 or base64), duck-typed `.tolist()` arrays,
-        and `str(value)` fallback.
+        Handles `Enum`, `Path`, `@dataclass`, custom `.to_dict()` objects, sets/tuples,
+        `bytes` (UTF-8 or base64), array-like `.tolist()` objects, and falls back to `str()`.
 
         Args:
-            value (Any): Arbitrary Python value returned by a CLI command or default spec.
+            value (Any): Any Python object to make JSON-safe.
 
         Returns:
-            Any: JSON-serializable structure (`dict`, `list`, `str`, `int`, `float`, `bool`, or `None`).
+            Any: Plain JSON-compatible value (`dict`, `list`, `str`, `int`, `float`, `bool`, or `None`).
+
+        Examples:
+            ```python
+            from pathlib import Path
+            from clio.agent import AgentResult
+
+            assert AgentResult.serialize({"out": Path("report.csv")}) == {"out": "report.csv"}
+            ```
         """
         match value:
             case None | bool():
@@ -242,7 +273,22 @@ class AgentResult:
 
 @final
 class StreamIO:
-    r"""Static namespace for binary-first UTF-8 stream and JSON emission."""
+    r"""Static namespace for fast binary-first UTF-8 stream writing, JSON output, and terminal checks.
+
+    Writes directly to underlying binary buffers (`sys.stdout.buffer`, `sys.stderr.buffer`,
+    or binary files) to avoid unnecessary text-layer overhead, while falling back cleanly
+    to text streams like `io.StringIO` when capturing output in tests.
+
+    Examples:
+        ```python
+        import io
+        from clio.agent import StreamIO
+
+        buf = io.BytesIO()
+        StreamIO.write_json({"status": "ok", "count": 3}, buf)
+        assert buf.getvalue() == b'{"status":"ok","count":3}\n'
+        ```
+    """
 
     _COMPACT_ENCODER: ClassVar[json.JSONEncoder] = json.JSONEncoder(
         ensure_ascii=False,

@@ -1,4 +1,4 @@
-r"""Native $O(1)$ CLI token scanner (`ScanPlan`), `ScanResult`, `OptionBinding`, and `CliError`/`ParseError`."""
+r"""Command-line argument scanner (`ScanPlan`, `ScanResult`, `OptionBinding`) and structured CLI errors (`CliError`, `ParseError`)."""
 
 import os
 import types
@@ -14,27 +14,54 @@ type EagerAction = Literal["help", "version", "schema", "help_md", "skill"]
 
 
 class CliError(Exception):
-    r"""Base exception for expected CLI application errors.
+    r"""Expected command-line error displayed cleanly without a Python traceback.
 
-    Exceptions inheriting from `CliError` (or passed via `catch_exceptions` to [`Cli`][clio.cli.Cli])
-    are caught gracefully by the runner, printed to `sys.stderr` with formatting, and exit with
-    a non-zero status code without dumping a raw Python traceback.
+    Raise `CliError` (or any subclass) inside a command when something fails in a normal,
+    user-facing way—such as invalid configuration or a missing input—and you want `clio`
+    to print a clean error message and exit with `exit_code`.
+
+    Attributes:
+        exit_code (int): Non-zero process exit status returned when this error terminates the CLI.
+
+    Examples:
+        ```python
+        from clio.parser import CliError
+
+
+        def check_port(port: int) -> None:
+            if not 1 <= port <= 65535:
+                raise CliError(f"Port must be between 1 and 65535, got {port}.", exit_code=2)
+        ```
     """
 
     __slots__ = ("exit_code",)
 
     def __init__(self, message: str, exit_code: int = 1) -> None:
+        r"""Create a user-facing CLI error.
+
+        Args:
+            message (str): Clear error message shown to the user or returned in `--json`.
+            exit_code (int): Process exit code (defaults to `1`).
+        """
         super().__init__(message)
         self.exit_code = exit_code
 
 
 class ParseError(CliError):
-    r"""Structured CLI token, option, or subcommand parsing error (exit status 2).
+    r"""Error raised when command-line flags, values, or terminal guards fail validation (exit code 2).
 
     Attributes:
-        usage (str): Compact CLI usage synopsis for the failing command level.
-        suggestions (tuple[str, ...]): Fuzzy-matched flag, subcommand, or choice suggestions.
-        command_path (str): Resolved program/subcommand label where parsing failed.
+        exit_code (int): Always `2` to follow standard CLI argument-error conventions.
+        usage (str): Compact `usage: ...` line for the command where parsing failed.
+        suggestions (tuple[str, ...]): Close flag, choice, or subcommand matches for "Did you mean?" hints.
+        command_path (str): Full program and subcommand name where parsing failed.
+
+    Examples:
+        ```python
+        from clio.parser import ParseError
+
+        raise ParseError("Unknown option '--verbos'", suggestions=("--verbose",), command_path="mytool")
+        ```
     """
 
     __slots__ = ("command_path", "suggestions", "usage")
@@ -47,6 +74,14 @@ class ParseError(CliError):
         suggestions: tuple[str, ...] = (),
         command_path: str = "",
     ) -> None:
+        r"""Create a command-line parsing error with optional usage and typo suggestions.
+
+        Args:
+            message (str): Description of the invalid or missing CLI argument.
+            usage (str): Plain usage line for the active command.
+            suggestions (tuple[str, ...]): Fuzzy-matched alternatives to suggest to the user.
+            command_path (str): Active program or subcommand path.
+        """
         super().__init__(message, exit_code=2)
         self.usage = usage
         self.suggestions = suggestions
@@ -55,12 +90,12 @@ class ParseError(CliError):
 
 @dataclass(frozen=True, slots=True)
 class OptionBinding:
-    r"""Immutable flag-to-parameter entry inside a compiled [`ScanPlan`][clio.parser.ScanPlan].
+    r"""Maps one CLI flag string (such as `"-w"`, `"--workers"`, or `"--no-cache"`) to its parameter.
 
     Attributes:
-        spec (ParameterSpec): Target parameter specification bound to this flag.
-        implicit_bool (bool | None): Implicit boolean value (`True` for `--flag`, `False` for `--no-flag`),
-            or `None` when the option consumes explicit argument token(s).
+        spec (ParameterSpec): Parameter specification bound to this flag.
+        implicit_bool (bool | None): Implicit value for boolean switch flags (`True` for `--flag`,
+            `False` for `--no-flag`), or `None` when the flag expects one or more value tokens.
     """
 
     spec: ParameterSpec
@@ -69,16 +104,16 @@ class OptionBinding:
 
 @dataclass(frozen=True, slots=True)
 class ScanResult:
-    r"""Immutable result of scanning a command's CLI token slice via [`ScanPlan.parse`][clio.parser.ScanPlan.parse].
+    r"""Output of scanning a command's argument tokens via [`ScanPlan.parse`][clio.parser.ScanPlan.parse].
 
     Attributes:
-        values (Mapping[str, Any]): Coerced parameter values keyed by Python parameter name.
-        verbose (bool): Whether `-V` / `--verbose` was requested.
-        json_mode (bool): Whether built-in `--json` output mode was requested.
-        dry_run (bool): Whether built-in `--dry-run` validation mode was requested.
-        eager_action (EagerAction | None): Eager introspection trigger (`"help"`, `"version"`,
-            `"schema"`, `"help_md"`, or `"skill"`), if encountered before `--`.
-        provided (frozenset[str]): Parameter names explicitly supplied via CLI tokens or `os.environ`.
+        values (Mapping[str, Any]): Converted parameter values keyed by Python parameter name.
+        verbose (bool): Whether `-V` or `--verbose` was passed.
+        json_mode (bool): Whether built-in `--json` output mode was passed.
+        dry_run (bool): Whether built-in `--dry-run` preview mode was passed.
+        eager_action (EagerAction | None): Built-in early-exit flag encountered before `--`
+            (`"help"`, `"version"`, `"schema"`, `"help_md"`, or `"skill"`), if any.
+        provided (frozenset[str]): Parameter names explicitly provided via CLI tokens or environment variables.
     """
 
     values: Mapping[str, Any]
@@ -91,14 +126,34 @@ class ScanResult:
 
 @dataclass(frozen=True, slots=True)
 class ScanPlan:
-    r"""Pre-compiled, immutable $O(1)$ CLI token scanner for a command's `ParameterSpec` sequence.
+    r"""Pre-built argument scanner that parses CLI tokens into typed Python values in a single pass.
+
+    Built once per command from its [`ParameterSpec`][clio.arg.ParameterSpec] sequence.
+    Uses a direct flag dictionary lookup for options, tracks positional arguments, applies
+    environment variable fallbacks, and enforces `Arg(block_tty=...)` terminal-safety guards.
 
     Attributes:
-        positionals (tuple[ParameterSpec, ...]): Ordered positional parameter specifications.
-        options (tuple[ParameterSpec, ...]): Ordered `--flag` option parameter specifications.
-        flag_map (Mapping[str, OptionBinding]): Read-only lookup mapping every short, long, and `--no-*`
-            flag string to its `OptionBinding`.
-        known_flags (tuple[str, ...]): All registered user option flags for fuzzy error suggestions.
+        positionals (tuple[ParameterSpec, ...]): Positional parameters in declaration order.
+        options (tuple[ParameterSpec, ...]): `--flag` option parameters in declaration order.
+        flag_map (Mapping[str, OptionBinding]): Read-only lookup mapping every short, long, and
+            `--no-*` flag to its [`OptionBinding`][clio.parser.OptionBinding].
+        known_flags (tuple[str, ...]): All registered option flags used for typo suggestions.
+        tty_guards (tuple[ParameterSpec, ...]): Parameters configured with `Arg(block_tty=...)`.
+
+    Examples:
+        ```python
+        from clio.arg import Arg, ParameterSpec
+        from clio.parser import ScanPlan
+
+        plan = ScanPlan.compile(
+            [
+                ParameterSpec(name="target", annotation=str),
+                ParameterSpec(name="count", annotation=int, default=1, arg_meta=Arg(short="-n")),
+            ]
+        )
+        res = plan.parse(["app", "-n", "3"], prog="deploy")
+        assert res.values == {"target": "app", "count": 3}
+        ```
     """
 
     _STDIN_SENTINELS: ClassVar[frozenset[str]] = frozenset({"-", "stdin", "/dev/stdin"})
@@ -112,7 +167,14 @@ class ScanPlan:
 
     @staticmethod
     def is_negative_number(token: str) -> bool:
-        r"""Return `True` if `token` is a negative integer or floating-point literal (e.g. `-42`, `-1.5`, `-.5`)."""
+        r"""Check whether a CLI token is a negative number (such as `-42`, `-1.5`, or `-.5`) rather than a flag.
+
+        Args:
+            token (str): Raw command-line token.
+
+        Returns:
+            bool: `True` if `token` parses as a negative numeric literal.
+        """
         if len(token) < 2 or token[0] != "-" or token[1] not in "0123456789.":
             return False
         try:
@@ -123,14 +185,29 @@ class ScanPlan:
 
     @staticmethod
     def fuzzy_suggest(candidate: str, pool: Sequence[str]) -> tuple[str, ...]:
-        r"""Compute close string matches via `difflib.get_close_matches` for error suggestions."""
+        r"""Find close spelling matches in `pool` for "Did you mean?" error hints.
+
+        Args:
+            candidate (str): Unrecognized flag, subcommand, or choice entered by the user.
+            pool (Sequence[str]): Valid names to match against.
+
+        Returns:
+            tuple[str, ...]: Best matching strings in descending similarity order.
+        """
         if not candidate or not pool:
             return ()
         return tuple(get_close_matches(candidate, pool))
 
     @staticmethod
     def clone_default(val: Any) -> Any:
-        r"""Return a shallow copy of mutable collection defaults so runs cannot mutate cached specs."""
+        r"""Shallow-copy mutable default collections (`list`, `set`, `dict`) so runs stay isolated.
+
+        Args:
+            val (Any): Parameter default value.
+
+        Returns:
+            Any: Shallow copy for `list`/`set`/`dict`, or `val` unchanged otherwise.
+        """
         if isinstance(val, list):
             return list(val)
         if isinstance(val, set):
@@ -141,13 +218,13 @@ class ScanPlan:
 
     @classmethod
     def compile(cls, specs: Sequence[ParameterSpec]) -> Self:
-        r"""Compile a stateless `ScanPlan` from an ordered sequence of `ParameterSpec` items.
+        r"""Build a reusable `ScanPlan` from an ordered sequence of parameter specifications.
 
         Args:
-            specs (Sequence[ParameterSpec]): Parameter specifications to index.
+            specs (Sequence[ParameterSpec]): Parameter definitions to index.
 
         Returns:
-            Self: Compiled `ScanPlan` instance.
+            Self: Compiled `ScanPlan` ready to parse CLI token lists.
         """
         positionals: list[ParameterSpec] = []
         options: list[ParameterSpec] = []
@@ -208,17 +285,24 @@ class ScanPlan:
         prog: str = "",
         usage: str = "",
     ) -> None:
-        r"""Raise `ParseError` (exit code 2) if `value` targets a standard stream attached to an interactive TTY.
+        r"""Refuse standard-stream sentinels when the matching stream is an interactive terminal.
+
+        Prevents pipelines from accidentally hanging on empty interactive `stdin` or dumping
+        binary data directly onto a user's screen over `stdout`.
 
         Args:
-            kind (PipeStreamName): Standard stream direction to guard (`"stdin"` or `"stdout"`).
-            value (Any): Scalar path/string or iterable of paths/strings to inspect for stream sentinels.
-            label (str | None): Optional CLI argument/flag label prefixed onto default error messages.
-            message (str | None): Optional custom error message overriding the default guidance.
-            hint_flag (str | None): Optional option flag (e.g. `"-o"`) rendered in stdout guidance.
-            metavar (str): Metavar placeholder rendered in stdout guidance.
-            prog (str): Command path attached to the raised `ParseError`.
-            usage (str): Compact usage synopsis attached to the raised `ParseError`.
+            kind (PipeStreamName): Stream direction to check (`"stdin"` or `"stdout"`).
+            value (Any): Single path/string or sequence of paths/strings to inspect for `"-"`,
+                `"stdin"`/`"/dev/stdin"`, or `"stdout"`/`"/dev/stdout"`.
+            label (str | None): Optional CLI argument or flag name prefixed onto default errors.
+            message (str | None): Custom error message overriding the built-in guidance.
+            hint_flag (str | None): Optional option flag (such as `"-o"`) shown in stdout guidance.
+            metavar (str): Placeholder name shown in stdout guidance (defaults to `"PATH"`).
+            prog (str): Program or command path attached to the raised [`ParseError`][clio.parser.ParseError].
+            usage (str): Plain usage line attached to the raised [`ParseError`][clio.parser.ParseError].
+
+        Raises:
+            ParseError: If `value` targets `kind` while that stream is attached to an interactive terminal.
         """
         sentinels = cls._STDIN_SENTINELS if kind == "stdin" else cls._STDOUT_SENTINELS
         matched = cls._find_stream_sentinel(value, sentinels)
@@ -249,7 +333,21 @@ class ScanPlan:
         usage: str = "",
         json_capture: bool = False,
     ) -> None:
-        r"""Validate all declarative `Arg(block_tty=...)` guards against bound parameter values."""
+        r"""Check every parameter marked with `Arg(block_tty=...)` against the parsed values.
+
+        Parameters owned by inactive optional `@dataclass` groups are skipped automatically,
+        and `"stdout"` guards are skipped when `--json` output capture is active.
+
+        Args:
+            values (Mapping[str, Any]): Parsed parameter values keyed by Python parameter name.
+            inactive (frozenset[str]): Parameter names belonging to unused optional dataclasses.
+            prog (str): Program or command path attached to any raised [`ParseError`][clio.parser.ParseError].
+            usage (str): Plain usage line attached to any raised [`ParseError`][clio.parser.ParseError].
+            json_capture (bool): Whether stdout is currently being captured for a `--json` run.
+
+        Raises:
+            ParseError: If an active guarded parameter targets an interactive terminal stream.
+        """
         for spec in self.tty_guards:
             if spec.name in inactive or spec.name not in values:
                 continue
@@ -335,20 +433,24 @@ class ScanPlan:
         allow_version: bool = False,
         enable_agent_flags: bool = False,
     ) -> ScanResult:
-        r"""Scan and coerce leaf CLI tokens into parameter values without intermediate `Namespace` objects.
+        r"""Parse and convert a command's raw CLI tokens into typed Python values.
+
+        Handles short/long flags, `--flag=value`, negative numbers, `--no-*` boolean toggles,
+        `--` end-of-options markers, repeated collection flags, environment variable defaults,
+        and built-in eager flags (`-h`, `-v`, `--schema`, `--help-md`, `--skill`).
 
         Args:
-            tokens (Sequence[str]): Raw CLI string tokens for this command level.
-            prog (str): Program or command path label used in error messages.
-            usage (str): Formatted plain-text usage line attached to any `ParseError`.
-            allow_version (bool): Whether `-v` / `--version` is active at this level.
-            enable_agent_flags (bool): Whether opt-in agent flags (`--json`, `--dry-run`, etc.) are enabled.
+            tokens (Sequence[str]): Raw CLI string tokens for this command.
+            prog (str): Program or command path shown in error messages.
+            usage (str): Plain usage line attached to any [`ParseError`][clio.parser.ParseError].
+            allow_version (bool): Recognize `-v` / `--version` at this command level.
+            enable_agent_flags (bool): Recognize `--json`, `--dry-run`, `--schema`, `--help-md`, and `--skill`.
 
         Returns:
-            ScanResult: Resolved parameter dictionary and runtime mode flags.
+            ScanResult: Converted parameter dictionary, active mode flags, and provided-parameter set.
 
         Raises:
-            ParseError: If unknown flags, invalid values/choices, or missing required arguments are detected.
+            ParseError: If an unknown flag, invalid value/choice, or missing required argument is found.
         """
         flag_map = self.flag_map
 

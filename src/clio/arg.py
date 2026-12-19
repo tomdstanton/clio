@@ -1,4 +1,4 @@
-r"""Declarative `Arg` metadata, `ParameterSpec` coercion, annotation unwrapping, and JSON Schema generation."""
+r"""Command-line argument metadata (`Arg`) and parameter type conversion and schema helpers (`ParameterSpec`)."""
 
 import dataclasses
 import enum
@@ -17,27 +17,41 @@ from clio.agent import AgentResult, PipeStreamName
 
 @dataclass(frozen=True, slots=True)
 class Arg:
-    r"""Immutable CLI parameter metadata for `typing.Annotated[T, Arg(...)]`.
+    r"""Extra command-line settings attached to a parameter via `typing.Annotated[T, Arg(...)]`.
 
-    Enables declarative configuration of short flags, help descriptions, metavars,
-    explicit choices, environment variable fallbacks, positional vs. option overrides,
-    option panel groups, and custom string-to-value parsers directly inside Python 3.14
-    type annotations inspected by `annotationlib`.
+    Use `Arg` inside a function, command, or `@dataclass` type annotation to add short
+    flags, custom help text, environment variable fallbacks, allowed choices, help panel
+    groups, custom parsers, nested dataclass flag prefixes, or terminal-safety guards.
 
     Attributes:
-        short (str | Sequence[str]): Short flag(s) or custom option aliases (e.g. `"-w"` or `("-w", "--num-workers")`).
-        help (str): Explicit help description (overrides docstring `Args:` entry when non-empty).
-        metavar (str | None): Custom placeholder name in usage and help output.
-        choices (Sequence[Any] | None): Explicit allowed argument values.
-        env (str | None): Environment variable name used as a fallback default if set in `os.environ`.
-        positional (bool | None): Force positional (`True`) or `--flag` option (`False`) regardless of default value.
-        group (str | None): Named help panel / Markdown table group (e.g. `"Network"` or `"Authentication"`).
-        parser (Callable[[str], Any] | None): Custom converter parsing a raw CLI string into the target type
-            (also bypasses automatic `@dataclass` parameter field-flattening).
-        prefix (str | bool | None): Namespace prefix applied when unpacking a `@dataclass` parameter or nested
-            `@dataclass` field (`True` uses the parameter/field name, a non-empty `str` uses that custom prefix).
-        block_tty (PipeStreamName | None): Refuse standard-stream sentinels (`"-"`, `"stdin"`/`"/dev/stdin"`,
-            or `"stdout"`/`"/dev/stdout"`) with a `ParseError` when the corresponding stream is an interactive TTY.
+        short (str | Sequence[str]): Short flag or extra option aliases (for example `"-w"` or `("-w", "--jobs")`).
+        help (str): Help description for this parameter (overrides any docstring `Args:` entry).
+        metavar (str | None): Custom placeholder shown in usage and help lines (for example `"PORT"`).
+        choices (Sequence[Any] | None): Explicit list of allowed values.
+        env (str | None): Environment variable name used as a fallback value when the flag is omitted.
+        positional (bool | None): Force this parameter to be positional (`True`) or a `--flag` option (`False`).
+        group (str | None): Custom section heading in `--help` and Markdown docs (for example `"Network"`).
+        parser (Callable[[str], Any] | None): Custom function that converts a raw CLI string into the target value.
+            Also prevents a `@dataclass` parameter from being unpacked into separate flags.
+        prefix (str | bool | None): Prefix added when unpacking a `@dataclass` parameter or nested field.
+            `True` uses the parameter or field name; a string uses that custom prefix.
+        block_tty (PipeStreamName | None): Refuse `"-"`, `"stdin"`/`"/dev/stdin"`, or `"stdout"`/`"/dev/stdout"`
+            when that standard stream is connected to an interactive terminal (`"stdin"` or `"stdout"`).
+
+    Examples:
+        ```python
+        from pathlib import Path
+        from typing import Annotated
+        from clio.arg import Arg
+
+
+        def process(
+            src: Annotated[Path, Arg(help="Input file or '-' for stdin.", block_tty="stdin")],
+            workers: Annotated[int, Arg(short="-w", env="WORKERS", group="Performance")] = 4,
+            out: Annotated[Path, Arg(short="-o", block_tty="stdout")] = Path("-"),
+        ) -> None:
+            ...
+        ```
     """
 
     short: str | Sequence[str] = ()
@@ -53,7 +67,15 @@ class Arg:
 
     @staticmethod
     def resolve_prefix(prefix: str | bool | None, fallback_name: str) -> str | None:
-        r"""Normalize an explicit `Arg.prefix` value into a snake_case identifier segment, or `None`."""
+        r"""Normalize an `Arg.prefix` setting into a clean underscore-separated prefix segment.
+
+        Args:
+            prefix (str | bool | None): Prefix setting (`True`, custom string, `False`, or `None`).
+            fallback_name (str): Parameter or field name used when `prefix` is `True`.
+
+        Returns:
+            str | None: Normalized prefix segment, or `None` when prefixing is disabled.
+        """
         if prefix is True:
             cleaned = fallback_name.strip().replace("-", "_").strip("_")
             return cleaned or None
@@ -64,19 +86,21 @@ class Arg:
 
     @property
     def short_flags(self) -> tuple[str, ...]:
-        r"""Normalized tuple of short or custom option flags."""
+        r"""Normalized tuple of short or extra option flag strings."""
         if isinstance(self.short, str):
             return (self.short,) if self.short else ()
         return tuple(flag for flag in self.short if flag)
 
     def merge(self, other: Self) -> Self:
-        r"""Merge two `Arg` specifications, allowing `other` to override non-empty fields.
+        r"""Combine two `Arg` instances so non-empty fields in `other` override fields in `self`.
+
+        Short flags from both instances are preserved without duplicates.
 
         Args:
-            other (Self): Higher-priority `Arg` metadata specification.
+            other (Self): Higher-priority `Arg` settings.
 
         Returns:
-            Self: Combined `Arg` instance.
+            Self: Merged `Arg` instance.
         """
         merged_short = (*self.short_flags, *(f for f in other.short_flags if f not in self.short_flags))
         return type(self)(
@@ -95,16 +119,36 @@ class Arg:
 
 @dataclass(frozen=True, slots=True)
 class ParameterSpec:
-    r"""Immutable introspected metadata for a single callable, `@dataclass`, or `__init__` parameter.
+    r"""Normalized description of a single CLI parameter extracted from a function or `@dataclass`.
+
+    Holds the parameter's name, unwrapped Python type, default value, help description,
+    and optional [`Arg`][clio.arg.Arg] metadata. Handles converting raw CLI strings into
+    typed Python values and generating JSON Schema property entries.
 
     Attributes:
-        name (str): Parameter identifier name.
-        annotation (Any): Resolved type annotation (unwrapped from `Annotated`, `TypeAliasType`, and optional union).
-        default (Any): Default parameter value, or `inspect.Parameter.empty`.
-        docstring (str): Resolved help description from `Arg.help`, field metadata, or docstring.
-        is_optional (bool): Whether parameter accepts `None` or has a default value.
-        kind (inspect._ParameterKind): Parameter binding kind (positional, keyword-only, etc.).
-        arg_meta (Arg | None): Optional `Annotated[T, Arg(...)]` CLI metadata descriptor.
+        name (str): Python parameter or field name.
+        annotation (Any): Unwrapped target type (stripped of `Annotated`, `type` aliases, and `| None`).
+        default (Any): Default value, or `inspect.Parameter.empty` if required.
+        docstring (str): Resolved help text from `Arg.help`, field metadata, or the docstring.
+        is_optional (bool): Whether the parameter accepts `None` or defines a default value.
+        kind (inspect._ParameterKind): Signature parameter kind (positional-only, keyword-only, etc.).
+        arg_meta (Arg | None): Extra [`Arg`][clio.arg.Arg] metadata from `Annotated`, if present.
+
+    Examples:
+        ```python
+        from clio.arg import Arg, ParameterSpec
+
+        spec = ParameterSpec(
+            name="workers",
+            annotation=int,
+            default=4,
+            docstring="Number of worker threads.",
+            is_optional=True,
+            arg_meta=Arg(short="-w"),
+        )
+        assert spec.option_flags == ("-w", "--workers")
+        assert spec.coerce_value("8") == 8
+        ```
     """
 
     name: str
@@ -117,16 +161,16 @@ class ParameterSpec:
 
     @staticmethod
     def parse_bool(value: str) -> bool:
-        r"""Parse a CLI or environment string token into a boolean value.
+        r"""Convert a CLI or environment string (`true`/`false`, `yes`/`no`, `1`/`0`, `on`/`off`) to a `bool`.
 
         Args:
-            value (str): Raw string token from the command line or environment.
+            value (str): Raw text token from the command line or an environment variable.
 
         Returns:
             bool: Parsed boolean value.
 
         Raises:
-            ValueError: If `value` cannot be interpreted as a boolean.
+            ValueError: If `value` is not a recognized boolean word.
         """
         match value.strip().lower():
             case "1" | "true" | "t" | "yes" | "y" | "on":
@@ -138,7 +182,15 @@ class ParameterSpec:
 
     @classmethod
     def substitute_type_params(cls, tp_expr: Any, param_map: Mapping[Any, Any]) -> Any:
-        r"""Substitute PEP 695 generic type parameters inside an alias value expression."""
+        r"""Replace generic type parameters inside a parameterized `type` alias with concrete types.
+
+        Args:
+            tp_expr (Any): Underlying type expression from a generic `type` alias.
+            param_map (Mapping[Any, Any]): Map from type parameter objects to concrete type arguments.
+
+        Returns:
+            Any: Concrete type expression with type parameters substituted.
+        """
         if not param_map:
             return tp_expr
         if tp_expr in param_map:
@@ -171,7 +223,15 @@ class ParameterSpec:
 
     @staticmethod
     def eval_forward_ref(ref: ForwardRef, owner: Any = None) -> Any:
-        r"""Evaluate a Python 3.14 `ForwardRef` using `Format.FORWARDREF` without raising `NameError`."""
+        r"""Resolve a deferred forward reference to its runtime type, returning `ref` unchanged if unavailable.
+
+        Args:
+            ref (ForwardRef): Forward reference object to evaluate.
+            owner (Any): Enclosing class or function namespace used for name lookup.
+
+        Returns:
+            Any: Resolved type object, or the original `ref` if it cannot be resolved yet.
+        """
         try:
             return ref.evaluate(owner=owner, format=Format.FORWARDREF)
         except NameError, AttributeError, TypeError, SyntaxError:
@@ -184,7 +244,15 @@ class ParameterSpec:
         *,
         owner: Any = None,
     ) -> tuple[Any, bool, Arg | None]:
-        r"""Unwrap `Annotated[T, ...]`, PEP 695 `TypeAliasType`, `ForwardRef`, and `T | None` into `(inner_type, has_none, arg_meta)`."""
+        r"""Peel `Annotated`, `type` aliases, forward references, and `| None` wrappers off a type hint.
+
+        Args:
+            raw_ann (Any): Raw type annotation from a function signature or `@dataclass` field.
+            owner (Any): Enclosing class or function used when evaluating forward references.
+
+        Returns:
+            tuple[Any, bool, Arg | None]: A `(inner_type, accepts_none, arg_meta)` tuple.
+        """
         arg_meta: Arg | None = None
         has_none = False
         current = raw_ann
@@ -261,7 +329,19 @@ class ParameterSpec:
 
     @classmethod
     def coerce_scalar(cls, raw: Any, target_ann: Any, param_name: str) -> Any:
-        r"""Coerce a single scalar value according to `target_ann`."""
+        r"""Convert a single CLI value into `target_ann` (handling `bool`, `Literal`, `Enum`, and callables).
+
+        Args:
+            raw (Any): Raw string token or already-typed value.
+            target_ann (Any): Expected scalar type annotation.
+            param_name (str): Parameter name included in validation error messages.
+
+        Returns:
+            Any: Converted Python value.
+
+        Raises:
+            ValueError: If `raw` is not a valid choice or cannot be converted to `target_ann`.
+        """
         if isinstance(target_ann, TypeAliasType) or isinstance(get_origin(target_ann), TypeAliasType):
             target_ann, _, _ = cls.unwrap_annotation(target_ann)
 
@@ -326,7 +406,19 @@ class ParameterSpec:
 
     @classmethod
     def is_cli_coercible_scalar(cls, ann: Any, *, owner: Any = None) -> bool:
-        r"""Return `True` when `ann` represents a general-purpose single-token CLI scalar type."""
+        r"""Check whether `ann` is a single-token type that can be parsed from a CLI string.
+
+        Recognizes built-in primitives, paths, `Enum`, `Literal`, standard-library value types
+        (such as `UUID`, `Decimal`, `datetime`, `IPv4Address`), custom `Arg(parser=...)`, and
+        single-argument string-constructible classes.
+
+        Args:
+            ann (Any): Type annotation to test.
+            owner (Any): Optional enclosing class or function for resolving forward references.
+
+        Returns:
+            bool: `True` if a single CLI token can be converted into `ann`.
+        """
         unwrapped, _, arg_meta = cls.unwrap_annotation(ann, owner=owner)
         if arg_meta is not None and arg_meta.parser is not None:
             return True
@@ -373,7 +465,15 @@ class ParameterSpec:
 
     @classmethod
     def is_cli_coercible_annotation(cls, raw_ann: Any, *, owner: Any = None) -> bool:
-        r"""Return `True` when `raw_ann` is directly coercible as a CLI scalar or collection."""
+        r"""Check whether `raw_ann` can be parsed directly from CLI arguments as a scalar or collection.
+
+        Args:
+            raw_ann (Any): Type annotation to test.
+            owner (Any): Optional enclosing class or function for resolving forward references.
+
+        Returns:
+            bool: `True` when `raw_ann` is a supported scalar, list/set/sequence, or typed tuple.
+        """
         unwrapped, _, arg_meta = cls.unwrap_annotation(raw_ann, owner=owner)
         if arg_meta is not None and arg_meta.parser is not None:
             return True
@@ -443,7 +543,7 @@ class ParameterSpec:
 
     @property
     def type_label(self) -> str:
-        r"""Human-readable representation of the parameter's annotation via `annotationlib.type_repr`."""
+        r"""Readable name of the parameter's Python type (for example `int`, `Path`, `list[str]`)."""
         if self.annotation is inspect.Parameter.empty:
             return "str"
         if isinstance(self.annotation, ForwardRef):
@@ -658,12 +758,13 @@ class ParameterSpec:
                 return {"type": "string"}
 
     def to_json_schema(self) -> dict[str, Any]:
-        r"""Compile parameter specification into a JSON Schema property definition.
+        r"""Build a JSON Schema property dictionary describing this parameter.
 
-        Includes `description`, `default`, `enum` choices, and `x-clio-*` CLI binding metadata.
+        Includes `type`, `description`, `default`, `enum` choices, and `x-clio-*` metadata
+        fields for CLI flags, positional status, environment variables, and terminal guards.
 
         Returns:
-            dict[str, Any]: JSON Schema property dictionary for this parameter.
+            dict[str, Any]: JSON Schema Draft 2020-12 property fragment.
         """
         schema = self._annotation_to_json_schema(self.annotation)
         meta = self.arg_meta
@@ -703,16 +804,17 @@ class ParameterSpec:
         return parser(str(raw))
 
     def coerce_value(self, value: Any) -> Any:
-        r"""Validate and coerce a raw CLI token, env string, or token sequence into `self.annotation`.
+        r"""Validate and convert a raw CLI token, environment string, or token list into `self.annotation`.
 
         Args:
-            value (Any): Raw input value or sequence of tokens.
+            value (Any): Raw token, comma-separated string, or list of tokens.
 
         Returns:
-            Any: Coerced Python value matching `self.annotation`.
+            Any: Converted Python value matching `self.annotation`.
 
         Raises:
-            ValueError: If `value` violates allowed choices, arity, or type conversion.
+            ValueError: If `value` has the wrong number of tuple items, is not an allowed choice,
+                or fails type conversion.
         """
         if value is None:
             return None

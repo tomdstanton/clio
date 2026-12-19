@@ -1,4 +1,4 @@
-r"""Root CLI application router (`Cli`), immutable configuration (`CliConfig`), and `PackageMeta` metadata helper."""
+r"""Root CLI application router (`Cli`), immutable settings (`CliConfig`), and installed package metadata (`PackageMeta`)."""
 
 import asyncio
 import importlib.metadata
@@ -7,7 +7,7 @@ import os
 import sys
 import types
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import IO, Any, ClassVar, Self
 
 from clio.agent import AgentErrorSpec, AgentMessage, AgentResult, StreamIO, _OutputCaptureContext
@@ -22,18 +22,31 @@ from clio.spinner import Spinner, SpinnerConfig
 
 @dataclass(frozen=True, slots=True)
 class PackageMeta:
-    r"""Immutable package distribution metadata extracted via `importlib.metadata`.
+    r"""Installed Python package details loaded from package metadata.
+
+    Reads fields such as version, summary, author, license, and project links from an
+    installed package's `pyproject.toml` metadata so a [`Cli`][clio.cli.Cli] can populate
+    its name, description, and `--version` output automatically.
 
     Attributes:
-        name (str): Distribution package name.
-        version (str): Installed distribution version string.
-        summary (str): One-line package summary from `pyproject.toml` / `METADATA`.
-        author (str): Package author name or email contact.
-        license (str): Package license identifier.
-        homepage (str): Homepage URL if declared in distribution metadata.
-        repository (str): Source repository URL if declared in distribution metadata.
-        documentation (str): Documentation URL if declared in distribution metadata.
-        urls (Mapping[str, str]): Read-only mapping of all `Project-URL` entries.
+        name (str): Installed package name.
+        version (str): Installed version string.
+        summary (str): Short one-line package description.
+        author (str): Author name or contact email.
+        license (str): License name or SPDX identifier.
+        homepage (str): Project homepage URL, if provided.
+        repository (str): Source code repository URL, if provided.
+        documentation (str): Documentation site URL, if provided.
+        urls (Mapping[str, str]): Read-only map of all declared project URLs.
+
+    Examples:
+        ```python
+        from clio.cli import PackageMeta
+
+        meta = PackageMeta.resolve("pyclio")
+        if meta is not None:
+            print(meta.format_display())
+        ```
     """
 
     _CACHE: ClassVar[dict[str, PackageMeta | None]] = {}
@@ -50,7 +63,14 @@ class PackageMeta:
 
     @classmethod
     def resolve(cls, package: str) -> PackageMeta | None:
-        r"""Resolve and cache distribution metadata for an installed Python package."""
+        r"""Look up and cache metadata for an installed Python package or import name.
+
+        Args:
+            package (str): Distribution name (such as `"pyclio"`) or top-level import name (such as `"clio"`).
+
+        Returns:
+            PackageMeta | None: Resolved package details, or `None` if the package is not installed.
+        """
         if not package:
             return None
         if package in cls._CACHE:
@@ -76,38 +96,42 @@ class PackageMeta:
                 urls[label.strip()] = url.strip()
 
         lower_urls = {k.lower(): v for k, v in urls.items()}
-        homepage = lower_urls.get("homepage") or meta.get("Home-page") or ""
-        repository = lower_urls.get("repository") or lower_urls.get("source") or ""
-        documentation = lower_urls.get("documentation") or lower_urls.get("docs") or ""
-
         result = cls(
             name=meta.get("Name") or package,
             version=meta.get("Version") or "",
             summary=meta.get("Summary") or "",
             author=meta.get("Author") or meta.get("Author-email") or "",
             license=meta.get("License-Expression") or meta.get("License") or "",
-            homepage=homepage,
-            repository=repository,
-            documentation=documentation,
+            homepage=lower_urls.get("homepage") or meta.get("Home-page") or "",
+            repository=lower_urls.get("repository") or lower_urls.get("source") or "",
+            documentation=lower_urls.get("documentation") or lower_urls.get("docs") or "",
             urls=types.MappingProxyType(urls),
         )
         cls._CACHE[package] = result
         return result
 
     def to_dict(self) -> dict[str, Any]:
-        r"""Serialize package metadata into a JSON-ready dictionary."""
-        payload: dict[str, Any] = {
-            "name": self.name,
-            "version": self.version,
-            "summary": self.summary,
-        }
+        r"""Convert package metadata into a plain dictionary omitting empty optional fields.
+
+        Returns:
+            dict[str, Any]: JSON-ready dictionary containing `name`, `version`, `summary`, and any populated links.
+        """
+        payload: dict[str, Any] = {"name": self.name, "version": self.version, "summary": self.summary}
         for attr in ("author", "license", "homepage", "repository", "documentation"):
             if val := getattr(self, attr):
                 payload[attr] = val
         return payload
 
     def format_display(self, *, agent_mode: bool | None = None) -> str:
-        r"""Render package metadata for human terminals or compact agent output."""
+        r"""Format package details as a bordered terminal card or plain key-value lines.
+
+        Args:
+            agent_mode (bool | None): Force plain compact text (`True`) or bordered panel output (`False`).
+                When `None`, follows `CLIO_AGENT` environment detection.
+
+        Returns:
+            str: Formatted metadata display string.
+        """
         title = f"{self.name} v{self.version}" if self.version else self.name
         rows = [
             (label, value)
@@ -148,21 +172,28 @@ class PackageMeta:
 
     @classmethod
     def emit(cls, package: str, *, version: str = "0.1.0", summary: str = "") -> dict[str, Any]:
-        r"""Resolve package metadata, print it in interactive terminal mode, and return a dict."""
+        r"""Display package metadata in interactive runs and return it as a dictionary.
+
+        Suppresses direct printing when `--json` capture is active so callers can return the
+        dictionary cleanly inside the structured JSON result.
+
+        Args:
+            package (str): Installed package or import name to inspect.
+            version (str): Fallback version string if the package is not installed.
+            summary (str): Fallback summary text if the package is not installed.
+
+        Returns:
+            dict[str, Any]: JSON-ready package metadata dictionary.
+        """
         resolved = cls.resolve(package)
         if resolved is None:
             meta = cls(name=package, version=version, summary=summary)
         elif (not resolved.version and version) or (not resolved.summary and summary):
-            meta = cls(
+            meta = replace(
+                resolved,
                 name=resolved.name or package,
                 version=resolved.version or version,
                 summary=resolved.summary or summary,
-                author=resolved.author,
-                license=resolved.license,
-                homepage=resolved.homepage,
-                repository=resolved.repository,
-                documentation=resolved.documentation,
-                urls=resolved.urls,
             )
         else:
             meta = resolved
@@ -173,18 +204,26 @@ class PackageMeta:
 
 @dataclass(frozen=True, slots=True)
 class CliConfig:
-    r"""Immutable configuration specification for a [`Cli`][clio.cli.Cli] application.
+    r"""Read-only configuration settings for a [`Cli`][clio.cli.Cli] application.
 
     Attributes:
-        prog (str | None): Program name displayed in usage.
-        description (str | None): Header description text displayed in top-level help.
-        epilog (str | None): Footer epilog text displayed in top-level help.
-        version (str | None): Program version string.
-        catch_exceptions (tuple[type[Exception], ...]): Exception classes trapped cleanly without traceback.
-        formatter (HelpFormatter): Immutable ANSI help and usage formatter specification.
-        package_meta (PackageMeta | None): Resolved `importlib.metadata` package specification, if any.
-        enable_agent_flags (bool): Whether opt-in agent CLI flags (`--json`, `--dry-run`, `--schema`,
-            `--help-md`, `--skill`) are registered.
+        prog (str | None): Program name shown in usage and help lines.
+        description (str | None): Introductory description shown at the top of `--help`.
+        epilog (str | None): Closing notes or examples shown at the bottom of `--help`.
+        version (str | None): Version string printed by `-v` / `--version`.
+        catch_exceptions (tuple[type[Exception], ...]): Exception types shown as clean error messages instead of tracebacks.
+        formatter (HelpFormatter): Layout and color formatter used for help screens and error boxes.
+        package_meta (PackageMeta | None): Auto-loaded package metadata, when available.
+        enable_agent_flags (bool): Whether built-in automation flags (`--json`, `--dry-run`, `--schema`,
+            `--help-md`, `--skill`) are enabled.
+
+    Examples:
+        ```python
+        from clio.cli import CliConfig
+        from clio.help import HelpFormatter
+
+        cfg = CliConfig(prog="mytool", version="1.2.0", formatter=HelpFormatter(boxed=False))
+        ```
     """
 
     prog: str | None = None
@@ -212,16 +251,58 @@ class _PreparedExecution:
 
 
 class Cli:
-    r"""Root Command Line Interface runner, lazy subcommand router, and context manager.
+    r"""Main entry point for building and running a command-line application.
 
-    Coordinates zero-`argparse` lazy subcommand routing, single-command execution,
-    synchronous and `async` command invocation, structured agent introspection, safe file
-    handle tracking, error trapping, and progress/spinner reporting.
+    Supports both single-command tools (`Cli(command=my_fn)`) and multi-command tools
+    (`Cli(commands=[cmd_a, cmd_b])`). Subcommands are loaded only when matched, so large
+    CLIs stay fast at startup. Also works as a `with Cli(...) as cli:` context manager to
+    close files opened via [`open_file`][clio.cli.Cli.open_file] and handle interrupts cleanly.
+
+    Examples:
+        Single-command CLI from a plain function:
+
+        ```python
+        from clio.cli import Cli
+
+
+        def greet(name: str, excited: bool = False) -> str:
+            return f"Hello, {name}{'!' if excited else '.'}"
+
+
+        cli = Cli(prog="greet", command=greet)
+        cli.run(["Ada", "--excited"])
+        ```
+
+        Multi-command CLI with automation flags enabled:
+
+        ```python
+        from clio.cli import Cli
+
+
+        def build(release: bool = False) -> str:
+            return "release" if release else "debug"
+
+
+        def test(pattern: str = "*") -> str:
+            return pattern
+
+
+        cli = Cli(prog="dev", commands=[build, test], enable_agent_flags=True)
+        cli.run(["build", "--release"])
+        ```
     """
 
     @staticmethod
     def has_unquoted_json_flag(tokens: Sequence[str], *, enabled: bool) -> bool:
-        r"""Return `True` if `--json` appears before any `--` end-of-options sentinel."""
+        r"""Check whether `--json` appears before any `--` end-of-options marker.
+
+        Args:
+            tokens (Sequence[str]): Raw command-line argument tokens.
+            enabled (bool): Whether built-in agent flags are enabled for this CLI.
+
+        Returns:
+            bool: `True` if `--json` should activate structured JSON output.
+        """
         if not enabled:
             return False
         for tok in tokens:
@@ -241,6 +322,28 @@ class Cli:
             flags.extend(("--json", "--dry-run", "--schema", "--help-md", "--skill"))
         return tuple(flags)
 
+    def _infer_package(self, prog: str | None) -> str | None:
+        r"""Infer installed package name from explicit `prog`, subclass module, or caller frame."""
+        if prog is not None:
+            return prog
+        if type(self) is not Cli:
+            mod_root = type(self).__module__.split(".", 1)[0]
+            if mod_root not in ("__main__", "builtins", "clio"):
+                return mod_root
+        if (frame := inspect.currentframe()) is not None:
+            caller = frame.f_back.f_back if frame.f_back is not None else None
+            while caller is not None:
+                caller_pkg = caller.f_globals.get("__package__")
+                if isinstance(caller_pkg, str) and caller_pkg:
+                    pkg_root = caller_pkg.split(".", 1)[0]
+                    if pkg_root == "clio":
+                        caller = caller.f_back
+                        continue
+                    if pkg_root not in ("__main__", "builtins"):
+                        return pkg_root
+                break
+        return None
+
     def __init__(
         self,
         prog: str | None = None,
@@ -256,34 +359,35 @@ class Cli:
         enable_agent_flags: bool = False,
         agent_mode: bool | None = None,
     ) -> None:
-        r"""Initialize root CLI application instance with optional `importlib.metadata` auto-population."""
+        r"""Create a CLI application with optional package metadata auto-detection.
+
+        Args:
+            prog (str | None): Program name shown in usage lines. Defaults to package metadata,
+                single-command name, or `sys.argv[0]`.
+            description (str | None): Top-level summary shown in `--help`.
+            epilog (str | None): Footer text shown at the end of `--help`.
+            version (str | None): Version string printed by `-v` / `--version`.
+            catch_exceptions (Iterable[type[Exception]]): Extra exception classes to report cleanly
+                instead of printing a traceback. [`CliError`][clio.parser.CliError] is always caught.
+            formatter (HelpFormatter): Custom help and error box formatter.
+            commands (Iterable[CommandTarget]): Top-level subcommands (functions, dataclasses,
+                [`Command`][clio.command.Command] subclasses, or [`CommandGroup`][clio.command.CommandGroup]s).
+            package (str | None): Installed package name to auto-populate `prog`, `description`, and `version`.
+            command (CommandTarget | None): Single root command for tools without subcommands.
+            enable_agent_flags (bool): Opt in to built-in `--json`, `--dry-run`, `--schema`,
+                `--help-md`, and `--skill` flags.
+            agent_mode (bool | None): Explicitly enable (`True`) or disable (`False`) compact output mode.
+                When `None`, reads the `CLIO_AGENT` environment variable.
+
+        Raises:
+            ValueError: If both `command` and `commands` are passed at the same time.
+        """
         self._open_handles: list[IO[Any]] = []
         cmd_list = list(commands)
         if command is not None and cmd_list:
             raise ValueError("Cannot specify both 'command' (single-command mode) and 'commands' (subcommand mode).")
 
-        candidate_pkg = package
-        if candidate_pkg is None:
-            if prog is not None:
-                candidate_pkg = prog
-            else:
-                if type(self) is not Cli:
-                    mod_root = type(self).__module__.split(".", 1)[0]
-                    if mod_root not in ("__main__", "builtins", "clio"):
-                        candidate_pkg = mod_root
-                if candidate_pkg is None and (frame := inspect.currentframe()) is not None:
-                    caller = frame.f_back
-                    while caller is not None:
-                        caller_pkg = caller.f_globals.get("__package__")
-                        if isinstance(caller_pkg, str) and caller_pkg:
-                            pkg_root = caller_pkg.split(".", 1)[0]
-                            if pkg_root == "clio":
-                                caller = caller.f_back
-                                continue
-                            if pkg_root not in ("__main__", "builtins"):
-                                candidate_pkg = pkg_root
-                        break
-
+        candidate_pkg = package if package is not None else self._infer_package(prog)
         pkg_meta = PackageMeta.resolve(candidate_pkg) if candidate_pkg else None
 
         if description is None and type(self) is not Cli:
@@ -292,12 +396,9 @@ class Cli:
                 description = parsed_desc
 
         if pkg_meta is not None:
-            if prog is None and pkg_meta.name:
-                prog = pkg_meta.name
-            if description is None and pkg_meta.summary:
-                description = pkg_meta.summary
-            if version is None and pkg_meta.version:
-                version = pkg_meta.version
+            prog = prog or pkg_meta.name or None
+            description = description or pkg_meta.summary or None
+            version = version or pkg_meta.version or None
 
         self._root_entry: _LazyCommandEntry | None = _LazyCommandEntry(command) if command is not None else None
         self._entries: list[_LazyCommandEntry] = []
@@ -328,30 +429,47 @@ class Cli:
 
     @property
     def agent_mode(self) -> bool:
-        r"""Whether token-efficient agent runtime mode (`CLIO_AGENT=1`) is active."""
+        r"""Whether compact, plain-text agent output mode (`CLIO_AGENT=1`) is active."""
         if self._agent_mode_override is not None:
             return self._agent_mode_override
         return AgentResult.detect_agent_mode()
 
     @property
     def root_command(self) -> BaseCommand | None:
-        r"""Materialize and return the single root command when configured via `Cli(command=...)`, else `None`."""
-        if self._root_entry is None:
-            return None
-        return self._root_entry.resolve(self)
+        r"""The resolved single root command when configured via `Cli(command=...)`, or `None`."""
+        return None if self._root_entry is None else self._root_entry.resolve(self)
 
     @property
     def commands(self) -> tuple[BaseCommand, ...]:
-        r"""Materialize and return all registered top-level subcommands."""
+        r"""All registered top-level subcommands in registration order."""
         return tuple(entry.resolve(self) for entry in self._entries)
 
     @classmethod
     def from_package(cls, package: str, **kwargs: Any) -> Self:
-        r"""Construct a `Cli` instance pre-populated from an installed package's `importlib.metadata`."""
+        r"""Create a [`Cli`][clio.cli.Cli] pre-filled with name, summary, and version from an installed package.
+
+        Args:
+            package (str): Installed distribution or import name.
+            **kwargs (Any): Additional keyword arguments forwarded to [`Cli.__init__`][clio.cli.Cli].
+
+        Returns:
+            Self: Configured CLI application instance.
+        """
         return cls(package=package, **kwargs)
 
     def add_command(self, command: CommandTarget) -> Self:
-        r"""Lazily index and attach a top-level command without compiling parameter specs."""
+        r"""Register a top-level subcommand without inspecting its parameters until it is invoked.
+
+        Args:
+            command (CommandTarget): Function, callable `@dataclass`, static namespace class,
+                [`Command`][clio.command.Command], or [`CommandGroup`][clio.command.CommandGroup].
+
+        Returns:
+            Self: This `Cli` instance so calls can be chained.
+
+        Raises:
+            ValueError: If this `Cli` was created in single-command mode (`Cli(command=...)`).
+        """
         if self._root_entry is not None:
             raise ValueError("Cannot add subcommands to a single-command Cli(command=...) instance.")
         entry = _LazyCommandEntry(command)
@@ -362,7 +480,14 @@ class Cli:
         return self
 
     def add_commands(self, *commands: CommandTarget) -> Self:
-        r"""Lazily index and attach multiple top-level commands."""
+        r"""Register multiple top-level subcommands in one call.
+
+        Args:
+            *commands (CommandTarget): Subcommands to register.
+
+        Returns:
+            Self: This `Cli` instance so calls can be chained.
+        """
         for command in commands:
             self.add_command(command)
         return self
@@ -375,7 +500,17 @@ class Cli:
         stream: IO[Any] | None = None,
         show_elapsed: bool = True,
     ) -> Spinner:
-        r"""Create an agent-aware [`Spinner`][clio.spinner.Spinner] inheriting this CLI's `agent_mode` setting."""
+        r"""Create a progress [`Spinner`][clio.spinner.Spinner] that inherits this CLI's `agent_mode` setting.
+
+        Args:
+            message (str): Status text displayed next to the spinner.
+            config (SpinnerConfig): Animation frames, speed, and completion symbols.
+            stream (IO[Any] | None): Output stream to write to (defaults to `sys.stderr`).
+            show_elapsed (bool): Append elapsed seconds when the spinner finishes.
+
+        Returns:
+            Spinner: Ready-to-use context manager and decorator spinner.
+        """
         return Spinner(
             message,
             config=config,
@@ -385,7 +520,11 @@ class Cli:
         )
 
     def format_usage(self) -> str:
-        r"""Render the single-line ANSI usage synopsis for the root CLI."""
+        r"""Build the single-line `usage: ...` summary for this CLI.
+
+        Returns:
+            str: Styled usage line ending with a newline.
+        """
         root_cmd = self.root_command
         positionals = root_cmd.get_scan_plan().positionals if root_cmd is not None else ()
         has_subs = root_cmd.has_subcommands() if root_cmd is not None else bool(self._entries)
@@ -394,7 +533,11 @@ class Cli:
         )
 
     def format_help(self) -> str:
-        r"""Render complete ANSI help output for the root CLI without evaluating subcommand annotations."""
+        r"""Render the full terminal help screen for this CLI.
+
+        Returns:
+            str: Formatted help output ending with a newline.
+        """
         root_cmd = self.root_command
         if root_cmd is not None:
             desc = self.config.description if self.config.description is not None else root_cmd.description
@@ -417,7 +560,20 @@ class Cli:
         )
 
     def to_markdown(self, *, heading_level: int = 1, include_global_options: bool = False) -> str:
-        r"""Generate zero-dependency GitHub-flavored Markdown documentation for the entire CLI application."""
+        r"""Generate GitHub-Flavored Markdown documentation for the CLI and all subcommands.
+
+        Args:
+            heading_level (int): Starting Markdown heading level (`1` for `#`, `2` for `##`, etc.).
+            include_global_options (bool): Repeat global flags inside each subcommand's option table.
+
+        Returns:
+            str: Complete Markdown reference document.
+
+        Examples:
+            ```python
+            md = cli.to_markdown(heading_level=2)
+            ```
+        """
         prog = self.prog
         root_cmd = self.root_command
         desc_text = self.config.description or (root_cmd.description if root_cmd is not None else None)
@@ -434,14 +590,12 @@ class Cli:
             md.parameter_sections(scan_plan.positionals, scan_plan.options, extra_option_rows=extra_rows)
         else:
             global_rows = MarkdownWriter.global_option_rows(
-                version=self.config.version,
-                enable_agent_flags=self.config.enable_agent_flags,
+                version=self.config.version, enable_agent_flags=self.config.enable_agent_flags
             )
             md.option_table((), extra_rows=global_rows, title="Global Options")
             resolved_cmds = self.commands
             md.command_table(
-                [(c.name, c.aliases, c.help_text or c.description) for c in resolved_cmds],
-                anchor_prefix=prog,
+                [(c.name, c.aliases, c.help_text or c.description) for c in resolved_cmds], anchor_prefix=prog
             )
             for cmd in resolved_cmds:
                 md.raw(
@@ -458,7 +612,17 @@ class Cli:
         return md.render()
 
     def to_json_schema(self) -> dict[str, Any]:
-        r"""Generate a complete JSON Schema manifest for the CLI application."""
+        r"""Generate a JSON Schema manifest describing every command and parameter in this CLI.
+
+        Returns:
+            dict[str, Any]: JSON Schema Draft 2020-12 dictionary with `prog`, `description`, `version`, and `commands`.
+
+        Examples:
+            ```python
+            schema = cli.to_json_schema()
+            print(list(schema["commands"]))
+            ```
+        """
         if self.root_command is not None:
             root_cmd = self.root_command
             desc = Colors.strip_ansi(self.config.description or root_cmd.description or "").strip()
@@ -476,7 +640,11 @@ class Cli:
         }
 
     def to_skill_md(self) -> str:
-        r"""Generate a zero-dependency Agent `SKILL.md` file (with YAML frontmatter) for the entire CLI."""
+        r"""Generate a ready-to-use `SKILL.md` guide (with YAML frontmatter) for AI coding agents.
+
+        Returns:
+            str: Markdown skill document summarizing usage tips and every command in this CLI.
+        """
         prog = self.prog or "cli"
         root_cmd = self.root_command
         raw_desc = (
@@ -647,6 +815,47 @@ class Cli:
         StreamIO.write_json(ok_env)
         return ok_env
 
+    def _consume_routing_flag(
+        self,
+        tok: str,
+        *,
+        allow_version: bool,
+        allow_agent: bool,
+        target_cmd: BaseCommand | None,
+        prog_prefix: str,
+        is_single_root: bool,
+        modes: list[bool],
+    ) -> bool:
+        r"""Handle eager actions and global routing flags (`-V`, `--json`, `--dry-run`)."""
+        self._check_eager_token(
+            tok,
+            allow_version=allow_version,
+            allow_agent=allow_agent,
+            target_cmd=target_cmd,
+            prog_prefix=prog_prefix,
+            is_single_root=is_single_root,
+        )
+        if tok in ("-V", "--verbose"):
+            modes[0] = True
+            return True
+        if allow_agent and tok == "--json":
+            modes[1] = True
+            return True
+        if allow_agent and tok == "--dry-run":
+            modes[2] = True
+            return True
+        return False
+
+    def _raise_unknown_routing_flag(self, tok: str, *, allow_version: bool, usage: str, command_path: str) -> None:
+        r"""Raise a `ParseError` with fuzzy suggestions for an unrecognized routing-level flag."""
+        pool = self._builtin_pool(has_version=allow_version, enable_agent_flags=self.config.enable_agent_flags)
+        raise ParseError(
+            f"unrecognized arguments: {tok}",
+            usage=usage,
+            suggestions=ScanPlan.fuzzy_suggest(tok.split("=", 1)[0], pool),
+            command_path=command_path,
+        )
+
     def _prepare_execution(self, args: Sequence[str] | None) -> _PreparedExecution | AgentResult | None:
         r"""Route subcommands lazily, scan tokens, and resolve dry-run or eager actions."""
         raw_tokens = list(sys.argv[1:] if args is None else args)
@@ -654,9 +863,7 @@ class Cli:
         has_version = self.config.version is not None
         json_requested = self.has_unquoted_json_flag(raw_tokens, enabled=enable_agent)
 
-        verbose = False
-        json_mode = False
-        dry_run = False
+        modes = [False, False, False]  # [verbose, json_mode, dry_run]
         target_cmd: BaseCommand | None = None
         prog_prefix = ""
         is_single_root = self._root_entry is not None
@@ -671,9 +878,7 @@ class Cli:
                 tokens: Sequence[str] = raw_tokens
             else:
                 root_usage = Colors.strip_ansi(self.format_usage()).strip()
-                idx = 0
-                total_root = len(raw_tokens)
-                after_dash = False
+                idx, total_root, after_dash = 0, len(raw_tokens), False
                 matched_entry: _LazyCommandEntry | None = None
 
                 while idx < total_root:
@@ -683,38 +888,20 @@ class Cli:
                         idx += 1
                         continue
                     if not after_dash:
-                        self._check_eager_token(
+                        if self._consume_routing_flag(
                             tok,
                             allow_version=has_version,
                             allow_agent=enable_agent,
                             target_cmd=None,
                             prog_prefix="",
                             is_single_root=False,
-                        )
-                        if tok in ("-V", "--verbose"):
-                            verbose = True
+                            modes=modes,
+                        ):
                             idx += 1
                             continue
-                        if enable_agent and tok == "--json":
-                            json_mode = True
-                            idx += 1
-                            continue
-                        if enable_agent and tok == "--dry-run":
-                            dry_run = True
-                            idx += 1
-                            continue
-
                         if len(tok) > 1 and tok[0] == "-":
-                            flag_part = tok.split("=", 1)[0]
-                            pool = self._builtin_pool(
-                                has_version=has_version,
-                                enable_agent_flags=enable_agent,
-                            )
-                            raise ParseError(
-                                f"unrecognized arguments: {tok}",
-                                usage=root_usage,
-                                suggestions=ScanPlan.fuzzy_suggest(flag_part, pool),
-                                command_path=self.prog,
+                            self._raise_unknown_routing_flag(
+                                tok, allow_version=has_version, usage=root_usage, command_path=self.prog
                             )
 
                     matched_entry = self._route_map.get(tok)
@@ -740,9 +927,7 @@ class Cli:
                         StreamIO.write(self.format_help(), end=b"")
                         return None
                     raise ParseError(
-                        "the following arguments are required: command",
-                        usage=root_usage,
-                        command_path=self.prog,
+                        "the following arguments are required: command", usage=root_usage, command_path=self.prog
                     )
 
                 current_cmd = matched_entry.resolve(self)
@@ -753,9 +938,7 @@ class Cli:
                 tokens = raw_tokens[idx:]
 
             while current_cmd.has_subcommands():
-                sub_idx = 0
-                sub_total = len(tokens)
-                descended = False
+                sub_idx, sub_total, descended = 0, len(tokens), False
                 cur_usage = Colors.strip_ansi(
                     self.format_usage() if is_single_root else current_cmd.format_usage(prog_prefix=prog_prefix)
                 ).strip()
@@ -764,39 +947,24 @@ class Cli:
                     tok = tokens[sub_idx]
                     if tok == "--":
                         break
-                    self._check_eager_token(
+                    if self._consume_routing_flag(
                         tok,
                         allow_version=is_single_root and has_version,
                         allow_agent=enable_agent,
                         target_cmd=current_cmd,
                         prog_prefix=prog_prefix,
                         is_single_root=is_single_root,
-                    )
-                    if tok in ("-V", "--verbose"):
-                        verbose = True
+                        modes=modes,
+                    ):
                         sub_idx += 1
                         continue
-                    if enable_agent and tok == "--json":
-                        json_mode = True
-                        sub_idx += 1
-                        continue
-                    if enable_agent and tok == "--dry-run":
-                        dry_run = True
-                        sub_idx += 1
-                        continue
-
                     if len(tok) > 1 and tok[0] == "-":
                         if current_cmd._is_executable():
                             break
-                        flag_part = tok.split("=", 1)[0]
-                        pool = self._builtin_pool(
-                            has_version=is_single_root and has_version,
-                            enable_agent_flags=enable_agent,
-                        )
-                        raise ParseError(
-                            f"unrecognized arguments: {tok}",
+                        self._raise_unknown_routing_flag(
+                            tok,
+                            allow_version=is_single_root and has_version,
                             usage=cur_usage,
-                            suggestions=ScanPlan.fuzzy_suggest(flag_part, pool),
                             command_path=prog_path,
                         )
 
@@ -805,13 +973,11 @@ class Cli:
                         prog_prefix = prog_path
                         prog_path = f"{prog_path} {child.name}"
                         cmd_path = (*cmd_path, child.name)
-                        current_cmd = child
-                        target_cmd = child
+                        current_cmd = target_cmd = child
                         tokens = tokens[sub_idx + 1 :]
                         is_single_root = False
                         descended = True
                         break
-
                     if current_cmd._is_executable():
                         break
 
@@ -826,14 +992,12 @@ class Cli:
 
                 if descended:
                     continue
-
                 if not current_cmd._is_executable():
                     raise ParseError(
                         f"the following arguments are required: {current_cmd.name}_subcommand",
                         usage=cur_usage,
                         command_path=prog_path,
                     )
-
                 tokens = tokens[sub_idx:]
                 break
 
@@ -841,8 +1005,7 @@ class Cli:
             leaf_usage = Colors.strip_ansi(
                 self.format_usage() if is_single_root else current_cmd.format_usage(prog_prefix=prog_prefix)
             ).strip()
-
-            if "--json" in scan_plan.flag_map and not json_mode:
+            if "--json" in scan_plan.flag_map and not modes[1]:
                 json_requested = False
 
             scan = scan_plan.parse(
@@ -879,9 +1042,9 @@ class Cli:
                 is_single_root=is_single_root,
             )
 
-        self.verbose = verbose or scan.verbose
-        is_json = json_mode or scan.json_mode
-        is_dry_run = dry_run or scan.dry_run
+        self.verbose = modes[0] or scan.verbose
+        is_json = modes[1] or scan.json_mode
+        is_dry_run = modes[2] or scan.dry_run
         cmd_label = " ".join(cmd_path)
 
         if is_dry_run:
@@ -913,10 +1076,7 @@ class Cli:
     ) -> None:
         cmd_path = err.command_path or (prepared.cmd_label if prepared.is_json else prepared.prog_path)
         norm = ParseError(
-            str(err),
-            usage=err.usage or prepared.leaf_usage,
-            suggestions=err.suggestions,
-            command_path=cmd_path,
+            str(err), usage=err.usage or prepared.leaf_usage, suggestions=err.suggestions, command_path=cmd_path
         )
         self._handle_parse_error(
             norm,
@@ -927,8 +1087,43 @@ class Cli:
             messages=messages,
         )
 
+    def _finish_json_run(
+        self,
+        prepared: _PreparedExecution,
+        ret: Any,
+        messages: Sequence[AgentMessage],
+        caught_parse: ParseError | None,
+        caught_exc: Exception | None,
+    ) -> AgentResult:
+        r"""Route post-capture parse errors or finalize the `--json` execution envelope."""
+        if caught_parse is not None:
+            self._handle_runtime_parse_error(caught_parse, prepared, messages)
+        return self._finalize_json_run(prepared.cmd_label, ret, messages, caught_exc)
+
     def run(self, args: Sequence[str] | None = None) -> Any:
-        r"""Parse CLI tokens and execute the matched command handler."""
+        r"""Parse command-line arguments and execute the matched command.
+
+        Automatically runs `async def` command handlers with `asyncio.run()`.
+
+        Args:
+            args (Sequence[str] | None): Argument list to parse. Defaults to `sys.argv[1:]`.
+
+        Returns:
+            Any: Return value of the executed command, an [`AgentResult`][clio.agent.AgentResult]
+                when `--json` or `--dry-run` is used, or `None` when empty help is printed.
+
+        Examples:
+            ```python
+            from clio.cli import Cli
+
+
+            def add(a: int, b: int) -> int:
+                return a + b
+
+
+            assert Cli(command=add).run(["2", "3"]) == 5
+            ```
+        """
         prepared = self._prepare_execution(args)
         if not isinstance(prepared, _PreparedExecution):
             return prepared
@@ -946,9 +1141,7 @@ class Cli:
                     caught_parse = p_err
                 except self.catch_exceptions as exc:
                     caught_exc = exc
-            if caught_parse is not None:
-                self._handle_runtime_parse_error(caught_parse, prepared, cap.messages)
-            return self._finalize_json_run(prepared.cmd_label, ret, cap.messages, caught_exc)
+            return self._finish_json_run(prepared, ret, cap.messages, caught_parse, caught_exc)
 
         try:
             ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
@@ -959,7 +1152,18 @@ class Cli:
             self.exit(str(exc), code=getattr(exc, "exit_code", 1))
 
     async def run_async(self, args: Sequence[str] | None = None) -> Any:
-        r"""Parse CLI tokens and asynchronously execute the matched command on the active event loop."""
+        r"""Parse command-line arguments and await the matched command on the running event loop.
+
+        Use this instead of [`run`][clio.cli.Cli.run] when calling from inside an active
+        `async` function.
+
+        Args:
+            args (Sequence[str] | None): Argument list to parse. Defaults to `sys.argv[1:]`.
+
+        Returns:
+            Any: Return value of the executed command or an [`AgentResult`][clio.agent.AgentResult]
+                in `--json` / `--dry-run` mode.
+        """
         prepared = self._prepare_execution(args)
         if not isinstance(prepared, _PreparedExecution):
             return prepared
@@ -977,9 +1181,7 @@ class Cli:
                     caught_parse = p_err
                 except self.catch_exceptions as exc:
                     caught_exc = exc
-            if caught_parse is not None:
-                self._handle_runtime_parse_error(caught_parse, prepared, cap.messages)
-            return self._finalize_json_run(prepared.cmd_label, ret, cap.messages, caught_exc)
+            return self._finish_json_run(prepared, ret, cap.messages, caught_parse, caught_exc)
 
         try:
             ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
@@ -990,7 +1192,7 @@ class Cli:
             self.exit(str(exc), code=getattr(exc, "exit_code", 1))
 
     def __enter__(self) -> Self:
-        r"""Enter context manager scope returning CLI instance."""
+        r"""Enter the CLI context manager so tracked files and errors are handled on exit."""
         return self
 
     def __exit__(
@@ -999,7 +1201,7 @@ class Cli:
         exc_val: BaseException | None,
         exc_tb: types.TracebackType | None,
     ) -> None:
-        r"""Exit context manager scope and clean up allocated resources."""
+        r"""Close tracked files and convert common terminal/OS errors into clean exits."""
         self.cleanup()
         if exc_type is None:
             return
@@ -1019,16 +1221,21 @@ class Cli:
                 sys.exit(1)
 
     def exit(self, msg: str, code: int = 1) -> None:
-        r"""Write error message to stderr and terminate process."""
+        r"""Print an error message to standard error and exit the process.
+
+        Args:
+            msg (str): Error message to display.
+            code (int): Non-zero exit status code.
+        """
         StreamIO.write_err(f"❌ {msg}")
         sys.exit(code)
 
     def __del__(self) -> None:
-        r"""Clean up resource handles upon garbage collection."""
+        r"""Close any remaining tracked file handles when the CLI is garbage-collected."""
         self.cleanup()
 
     def cleanup(self) -> None:
-        r"""Close any open file handles tracked by this CLI instance."""
+        r"""Close all file handles opened through [`open_file`][clio.cli.Cli.open_file] except standard streams."""
         if not self._open_handles:
             return
         std_streams = (sys.stdout, sys.stdin, sys.stderr)
@@ -1039,7 +1246,14 @@ class Cli:
         self._open_handles.clear()
 
     def msg(self, msg: str | None) -> None:
-        r"""Write UTF-8 informational message to stderr if verbose mode is enabled."""
+        r"""Write a status message to standard error when verbose mode (`-V` / `--verbose`) is active.
+
+        In `--json` mode, records the message in the structured `messages` list instead of
+        writing to standard error.
+
+        Args:
+            msg (str | None): Message text to emit.
+        """
         if self.verbose:
             if (sink := AgentResult._ACTIVE_MESSAGE_SINK.get()) is not None and msg is not None:
                 sink.append(AgentMessage(level="info", text=Colors.strip_ansi(str(msg)).strip()))
@@ -1047,7 +1261,15 @@ class Cli:
             StreamIO.write_err("" if msg is None else str(msg))
 
     def progress(self, iterable: Iterable[Any], msg: str) -> Iterable[Any]:
-        r"""Wrap iterable to display live progress counter on stderr when verbose mode is active."""
+        r"""Yield items from an iterable while displaying a progress counter in verbose mode.
+
+        Args:
+            iterable (Iterable[Any]): Items to iterate over.
+            msg (str): Prefix label printed before the `current/total` counter.
+
+        Yields:
+            Any: Each item from `iterable` unchanged.
+        """
         if not self.verbose:
             yield from iterable
             return
@@ -1074,7 +1296,25 @@ class Cli:
         StreamIO.write_err(b"")
 
     def open_file(self, file: str | os.PathLike[str], mode: str = "rb") -> IO[Any]:
-        r"""Open file path or return standard `stdin`/`stdout` stream handle with tracking."""
+        r"""Open a filesystem path or standard stream (`"-"`, `"stdin"`, `"stdout"`) with automatic cleanup.
+
+        When `file` is `"-"`, opens `sys.stdin` (or `sys.stdin.buffer` in binary mode) for read
+        modes, and `sys.stdout` (or `sys.stdout.buffer`) for write/append/create modes. All
+        real files opened by this method are closed automatically by [`cleanup`][clio.cli.Cli.cleanup].
+
+        Args:
+            file (str | os.PathLike[str]): Path to open, or `"-"` / `"stdin"` / `"stdout"`.
+            mode (str): Standard Python file mode string (such as `"rb"`, `"r"`, `"wb"`, `"w"`).
+
+        Returns:
+            IO[Any]: Opened file object or standard stream handle.
+
+        Examples:
+            ```python
+            with Cli(prog="demo") as cli:
+                fh = cli.open_file("-", "wb")
+            ```
+        """
         raw_path = os.fspath(file)
         is_bin = "b" in mode
         is_write = any(ch in mode for ch in ("w", "a", "x"))

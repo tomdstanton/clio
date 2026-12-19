@@ -1,7 +1,7 @@
 [project]
 name = "pyclio"
 dynamic = ["version"]
-description = "Lightweight, zero-dependency, agent-native CLI framework for Python 3.14+."
+description = "Fast, lightweight, agent-native CLI framework for modern Python"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
@@ -30,6 +30,8 @@ clio = "clio.runner:Runner.main"
 docs = [
     "zensical>=0.1.5",
     "mkdocstrings[python]",
+    "markdown-exec>=1.14.0",
+    "xy>=0.0.11",
 ]
 test = [
     "pytest>=8.0.0",
@@ -39,7 +41,10 @@ test = [
     "pytest-cov>=7.1.0",
 ]
 typing = [
+    "pytest>=8.0.0",
+    "pytest-benchmark>=5.1.0",
     "ty",
+    "xy>=0.0.11",
 ]
 lint = [
     "ruff",

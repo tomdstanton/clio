@@ -3,7 +3,7 @@ r"""Pre-compiled argument binding and command execution plans (`DataclassBinding
 import dataclasses
 import types
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Self
 
 from clio.docstr import CompiledSpecs, DataclassTree, DocstringParser, DocstringSpec
@@ -28,7 +28,7 @@ class DataclassBinding:
 
     Examples:
         ```python
-        from dataclasses import dataclass
+        from dataclasses import dataclass, field
         from clio.docstr import DocstringParser
         from clio.plan import DataclassBinding
 
@@ -537,6 +537,8 @@ class CommandSpec:
         docstring_spec (DocstringSpec): Cached docstring text and parameter definitions.
         call_plan (CallPlan): Pre-built execution plan for calling `__call__`.
         scan_plan (ScanPlan): Pre-built CLI flag and positional argument scanner.
+        sections (Mapping[str, str]): Merged documentation sections (`notes`, `tips`, `important`,
+            `warnings`, `examples`, `see_also`, `references`).
 
     Examples:
         ```python
@@ -563,6 +565,12 @@ class CommandSpec:
     docstring_spec: DocstringSpec
     call_plan: CallPlan
     scan_plan: ScanPlan
+    sections: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def examples(self) -> str:
+        r"""Resolved `examples` section Markdown body, or `""` when none is defined."""
+        return self.sections.get("examples", "")
 
     @staticmethod
     def get_cmd_meta(target_cls: type[Any], attr: str, default: Any = "") -> Any:
@@ -616,6 +624,12 @@ class CommandSpec:
             elif raw_desc:
                 raw_help = raw_desc.strip().split("\n", 1)[0]
 
+        merged_sections = DocstringParser.merge_sections(
+            doc_spec.sections,
+            overrides=cls.get_cmd_meta(cmd_cls, "sections", None),
+            examples=cls.get_cmd_meta(cmd_cls, "examples", None),
+        )
+
         return cls(
             name=raw_name,
             aliases=raw_aliases,
@@ -624,4 +638,5 @@ class CommandSpec:
             docstring_spec=doc_spec,
             call_plan=CallPlan.compile(cmd_cls),
             scan_plan=ScanPlan.compile(doc_spec.specs),
+            sections=merged_sections,
         )

@@ -113,6 +113,11 @@ class BaseCommand(ABC):
         aliases (Sequence[str]): Alternative short names or abbreviations for this command.
         description (str): Full description shown at the top of the command's `--help` output.
         help_text (str): Short one-line summary shown in the parent command's table.
+        examples (str | Sequence[str] | None): Usage examples shown in `--help` and Markdown docs.
+            Strings are treated as Markdown; sequences of shell commands are fenced in ```` ```bash ````.
+            Set to `""` or `()` to suppress docstring examples.
+        sections (Mapping[str, str] | None): Optional per-section documentation overrides keyed by
+            `notes`, `tips`, `important`, `warnings`, `examples`, `see_also`, or `references`.
         subcommands (Sequence[CommandTarget]): Child subcommands declared directly on the class.
         cli (Any): Parent [`Cli`][clio.cli.Cli] application once attached, or `None`.
     """
@@ -124,8 +129,11 @@ class BaseCommand(ABC):
     aliases: Sequence[str] = ()
     description: str = ""
     help_text: str = ""
+    examples: str | Sequence[str] | None = None
+    sections: Mapping[str, str] | None = None
     subcommands: Sequence[CommandTarget] = ()
     cli: Any
+    _base_sections: Mapping[str, str]
     _sub_entries: list[_LazyCommandEntry]
     _sub_route_map: dict[str, _LazyCommandEntry]
 
@@ -257,6 +265,8 @@ class BaseCommand(ABC):
                 object.__setattr__(self, "help_text", spec.help_text)
             elif self.description:
                 object.__setattr__(self, "help_text", self.description.strip().split("\n", 1)[0])
+        if getattr(self, "_base_sections", None) is None:
+            object.__setattr__(self, "_base_sections", spec.sections)
 
         object.__setattr__(self, "_sub_entries", [])
         object.__setattr__(self, "_sub_route_map", {})
@@ -366,6 +376,27 @@ class BaseCommand(ABC):
             has_subcommands=self.has_subcommands(),
         )
 
+    def resolved_sections(self) -> Mapping[str, str]:
+        r"""Return merged documentation sections (`notes`, `tips`, `important`, `warnings`, `examples`, `see_also`, `references`).
+
+        Combines sections extracted from docstrings with any class-level or instance-level
+        `sections` and `examples` overrides.
+
+        Returns:
+            Mapping[str, str]: Read-only mapping of canonical section keys to Markdown bodies.
+        """
+        base = getattr(self, "_base_sections", None)
+        if base is None:
+            base = type(self).get_spec().sections
+        inst_dict = getattr(self, "__dict__", None)
+        if inst_dict is not None:
+            raw_sections = inst_dict.get("sections", CommandSpec.get_cmd_meta(type(self), "sections", None))
+            raw_examples = inst_dict.get("examples", CommandSpec.get_cmd_meta(type(self), "examples", None))
+        else:
+            raw_sections = CommandSpec.get_cmd_meta(type(self), "sections", None)
+            raw_examples = CommandSpec.get_cmd_meta(type(self), "examples", None)
+        return DocstringParser.merge_sections(base, overrides=raw_sections, examples=raw_examples)
+
     def format_help(
         self,
         *,
@@ -388,6 +419,7 @@ class BaseCommand(ABC):
         return fmt.format_help(
             full_prog,
             description=self.description,
+            examples=self.resolved_sections().get("examples"),
             scan_plan=self.get_scan_plan(),
             subcommands=self._subcommand_help_rows(),
             subcommands_title=f"'{self.name}' subcommands",
@@ -439,6 +471,7 @@ class BaseCommand(ABC):
             subcommands=sub_rows,
             child_blocks=child_blocks,
             extra_option_rows=extra_opts,
+            sections=self.resolved_sections(),
         )
 
     def validate_scanned_values(
@@ -648,6 +681,8 @@ class CommandGroup(BaseCommand):
         aliases: Sequence[str] = (),
         description: str = "",
         help_text: str = "",
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
     ) -> CommandGroup:
         r"""Build a `CommandGroup` from a class containing public `@staticmethod` / `@classmethod` functions.
 
@@ -657,6 +692,8 @@ class CommandGroup(BaseCommand):
             aliases (Sequence[str]): Alternative trigger names for the group.
             description (str): Override the full help description.
             help_text (str): Override the short one-line summary.
+            examples (str | Sequence[str] | None): Optional usage examples override for `--help` and Markdown.
+            sections (Mapping[str, str] | None): Optional per-section documentation overrides.
 
         Returns:
             CommandGroup: Group populated with all public static and class methods of `namespace_cls`.
@@ -688,6 +725,15 @@ class CommandGroup(BaseCommand):
             or doc_help
             or (group.description.strip().split("\n", 1)[0] if group.description else "")
         )
+        group._base_sections = DocstringParser.merge_sections(
+            DocstringParser.parse_sections(namespace_cls),
+            overrides=CommandSpec.get_cmd_meta(namespace_cls, "sections", None),
+            examples=CommandSpec.get_cmd_meta(namespace_cls, "examples", None),
+        )
+        if sections is not None:
+            group.sections = sections
+        if examples is not None:
+            group.examples = examples
         for attr_name, raw_val in namespace_cls.__dict__.items():
             if attr_name.startswith("_"):
                 continue
@@ -761,6 +807,8 @@ class Command(BaseCommand, ABC):
         prog: str | None = None,
         description: str | None = None,
         epilog: str | None = None,
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
         version: str | None = None,
         catch_exceptions: Iterable[type[Exception]] = (),
         formatter: HelpFormatter = HelpFormatter.DEFAULT,
@@ -774,6 +822,8 @@ class Command(BaseCommand, ABC):
             prog (str | None): Program name shown in usage output.
             description (str | None): Override top-level description text.
             epilog (str | None): Footer text shown at the bottom of `--help`.
+            examples (str | Sequence[str] | None): Optional usage examples override for `--help` and Markdown.
+            sections (Mapping[str, str] | None): Optional per-section documentation overrides.
             version (str | None): Version string printed by `-v` / `--version`.
             catch_exceptions (Iterable[type[Exception]]): Extra exception types to display cleanly.
             formatter (HelpFormatter): Custom help and error formatter.
@@ -788,6 +838,8 @@ class Command(BaseCommand, ABC):
             prog=prog or str(CommandSpec.get_cmd_meta(cls, "name", "") or cls.__name__.lower()),
             description=description,
             epilog=epilog,
+            examples=examples,
+            sections=sections,
             version=version,
             catch_exceptions=catch_exceptions,
             formatter=formatter,
@@ -804,6 +856,8 @@ class Command(BaseCommand, ABC):
         prog: str | None = None,
         description: str | None = None,
         epilog: str | None = None,
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
         version: str | None = None,
         catch_exceptions: Iterable[type[Exception]] = (),
         formatter: HelpFormatter = HelpFormatter.DEFAULT,
@@ -817,6 +871,8 @@ class Command(BaseCommand, ABC):
             prog (str | None): Program name shown in usage output.
             description (str | None): Override top-level description text.
             epilog (str | None): Footer text shown at the bottom of `--help`.
+            examples (str | Sequence[str] | None): Optional usage examples override for `--help` and Markdown.
+            sections (Mapping[str, str] | None): Optional per-section documentation overrides.
             version (str | None): Version string printed by `-v` / `--version`.
             catch_exceptions (Iterable[type[Exception]]): Extra exception types to display cleanly.
             formatter (HelpFormatter): Custom help and error formatter.
@@ -831,6 +887,8 @@ class Command(BaseCommand, ABC):
             prog=prog or str(CommandSpec.get_cmd_meta(cls, "name", "") or cls.__name__.lower()),
             description=description,
             epilog=epilog,
+            examples=examples,
+            sections=sections,
             version=version,
             catch_exceptions=catch_exceptions,
             formatter=formatter,
@@ -849,6 +907,8 @@ class Command(BaseCommand, ABC):
         aliases: Sequence[str] = (),
         description: str = "",
         help_text: str = "",
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
     ) -> DataclassCommand:
         r"""Wrap a `@dataclass` class as a runnable CLI command.
 
@@ -863,6 +923,8 @@ class Command(BaseCommand, ABC):
             aliases (Sequence[str]): Alternative trigger names for the command.
             description (str): Override the full help description.
             help_text (str): Override the short one-line summary.
+            examples (str | Sequence[str] | None): Optional usage examples override for `--help` and Markdown.
+            sections (Mapping[str, str] | None): Optional per-section documentation overrides.
 
         Returns:
             DataclassCommand: Runnable command backed by `dc_cls`.
@@ -901,6 +963,8 @@ class Command(BaseCommand, ABC):
             aliases=aliases,
             description=description,
             help_text=help_text,
+            examples=examples,
+            sections=sections,
         )
 
     @classmethod
@@ -912,6 +976,8 @@ class Command(BaseCommand, ABC):
         aliases: Sequence[str] = (),
         description: str = "",
         help_text: str = "",
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
     ) -> FunctionCommand:
         r"""Wrap a plain synchronous or `async` Python function as a CLI command.
 
@@ -921,6 +987,8 @@ class Command(BaseCommand, ABC):
             aliases (Sequence[str]): Alternative trigger names (underscore names get a kebab-case alias by default).
             description (str): Override the full help description.
             help_text (str): Override the short one-line summary.
+            examples (str | Sequence[str] | None): Optional usage examples override for `--help` and Markdown.
+            sections (Mapping[str, str] | None): Optional per-section documentation overrides.
 
         Returns:
             FunctionCommand: Runnable command backed by `fn`.
@@ -944,6 +1012,8 @@ class Command(BaseCommand, ABC):
             aliases=aliases,
             description=description,
             help_text=help_text,
+            examples=examples,
+            sections=sections,
         )
 
     @classmethod
@@ -956,6 +1026,8 @@ class Command(BaseCommand, ABC):
         aliases: Sequence[str] = (),
         description: str = "",
         help_text: str = "",
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
     ) -> BoundMethodCommand:
         r"""Wrap an instance method by combining its parameters with `owner_cls`'s constructor.
 
@@ -969,6 +1041,8 @@ class Command(BaseCommand, ABC):
             aliases (Sequence[str]): Alternative trigger names.
             description (str): Override the full help description.
             help_text (str): Override the short one-line summary.
+            examples (str | Sequence[str] | None): Optional usage examples override for `--help` and Markdown.
+            sections (Mapping[str, str] | None): Optional per-section documentation overrides.
 
         Returns:
             BoundMethodCommand: Runnable command combining `owner_cls` and `method_name`.
@@ -997,6 +1071,8 @@ class Command(BaseCommand, ABC):
             aliases=aliases,
             description=description,
             help_text=help_text,
+            examples=examples,
+            sections=sections,
         )
 
 
@@ -1031,6 +1107,8 @@ class DataclassCommand(Command):
         aliases: Sequence[str] = (),
         description: str = "",
         help_text: str = "",
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
     ) -> None:
         r"""Create a command adapter from a `@dataclass` class.
 
@@ -1041,6 +1119,8 @@ class DataclassCommand(Command):
             aliases (Sequence[str]): Alternative trigger names.
             description (str): Override the full help description.
             help_text (str): Override the short one-line summary.
+            examples (str | Sequence[str] | None): Optional usage examples override for `--help` and Markdown.
+            sections (Mapping[str, str] | None): Optional per-section documentation overrides.
         """
         self._dc_cls = dc_cls
         self._handler = handler
@@ -1078,6 +1158,15 @@ class DataclassCommand(Command):
             or doc_help
             or (self.description.strip().split("\n", 1)[0] if self.description else "")
         )
+        self._base_sections = DocstringParser.merge_sections(
+            DocstringParser.parse_sections(dc_cls),
+            overrides=CommandSpec.get_cmd_meta(dc_cls, "sections", None),
+            examples=CommandSpec.get_cmd_meta(dc_cls, "examples", None),
+        )
+        if sections is not None:
+            self.sections = sections
+        if examples is not None:
+            self.examples = examples
         super().__init__()
 
     @override
@@ -1206,6 +1295,8 @@ class FunctionCommand(Command):
         aliases: Sequence[str] = (),
         description: str = "",
         help_text: str = "",
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
     ) -> None:
         r"""Create a command adapter from a Python function or bound method.
 
@@ -1215,6 +1306,8 @@ class FunctionCommand(Command):
             aliases (Sequence[str]): Alternative trigger names.
             description (str): Override the full help description.
             help_text (str): Override the short one-line summary.
+            examples (str | Sequence[str] | None): Optional usage examples override for `--help` and Markdown.
+            sections (Mapping[str, str] | None): Optional per-section documentation overrides.
 
         Raises:
             TypeError: If `fn` is a class, a `BaseCommand`, or not callable.
@@ -1248,6 +1341,11 @@ class FunctionCommand(Command):
         self.help_text = str(
             help_text or doc_help or (self.description.strip().split("\n", 1)[0] if self.description else "")
         )
+        self._base_sections = DocstringParser.parse_sections(fn)
+        if sections is not None:
+            self.sections = sections
+        if examples is not None:
+            self.examples = examples
         super().__init__()
 
     @override
@@ -1367,6 +1465,8 @@ class BoundMethodCommand(Command):
         aliases: Sequence[str] = (),
         description: str = "",
         help_text: str = "",
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
     ) -> None:
         r"""Create a command adapter for `owner_cls.<method_name>`.
 
@@ -1377,6 +1477,8 @@ class BoundMethodCommand(Command):
             aliases (Sequence[str]): Alternative trigger names.
             description (str): Override the full help description.
             help_text (str): Override the short one-line summary.
+            examples (str | Sequence[str] | None): Optional usage examples override for `--help` and Markdown.
+            sections (Mapping[str, str] | None): Optional per-section documentation overrides.
         """
         raw_method = getattr(owner_cls, method_name)
         self._owner_cls = owner_cls
@@ -1405,6 +1507,14 @@ class BoundMethodCommand(Command):
         self.help_text = str(
             help_text or m_help or c_help or (self.description.strip().split("\n", 1)[0] if self.description else "")
         )
+        self._base_sections = DocstringParser.merge_sections(
+            DocstringParser.parse_sections(owner_cls),
+            overrides=DocstringParser.parse_sections(raw_method),
+        )
+        if sections is not None:
+            self.sections = sections
+        if examples is not None:
+            self.examples = examples
         super().__init__()
 
     @override

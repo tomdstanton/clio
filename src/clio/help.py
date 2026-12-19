@@ -1,7 +1,8 @@
 r"""Terminal help screen, usage line, and boxed error renderer (`HelpFormatter`)."""
 
-import enum
+import inspect
 import os
+import re
 import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -45,6 +46,7 @@ class HelpFormatter:
     PANEL_TITLE_STYLE: ClassVar[Style] = Style(fg=Colors.CYAN, bold=True)
     ERROR_BORDER_STYLE: ClassVar[Style] = Style(fg=Colors.RED, bold=True)
     ERROR_TITLE_STYLE: ClassVar[Style] = Style(fg=Colors.RED, bold=True)
+    _FENCE_LINE_RE: ClassVar[re.Pattern[str]] = re.compile(r"^\s*(?:`{3,}|~{3,})[^`~]*$")
     _AGENT_OPTIONS: ClassVar[tuple[tuple[str, str], ...]] = (
         ("--json", "Emit structured JSON execution envelope"),
         ("--dry-run", "Validate arguments and inspect resolved CallPlan without executing"),
@@ -172,12 +174,11 @@ class HelpFormatter:
             if env_tag not in spec.docstring:
                 chunks.append(Colors.muted(env_tag))
 
-        if is_option and self.show_defaults:
-            if spec.is_required:
+        if self.show_defaults:
+            if is_option and spec.is_required:
                 chunks.append(Colors.warning("[required]"))
-            elif spec.has_default and spec.default is not None and spec.default != "" and spec.default != []:
-                default_val = spec.default.value if isinstance(spec.default, enum.Enum) else spec.default
-                chunks.append(Colors.muted(f"[default: {default_val}]"))
+            elif (help_default := spec.format_help_default()) is not None:
+                chunks.append(Colors.muted(f"[default: {help_default}]"))
 
         return " ".join(chunks)
 
@@ -301,11 +302,55 @@ class HelpFormatter:
         heading = Colors.info(Colors.bold(f"{title}:"))
         return "\n".join((heading, *lines))
 
+    @classmethod
+    def _strip_markdown_fences(cls, raw: str | Sequence[str]) -> list[str]:
+        r"""Convert a Markdown string or command sequence into clean terminal example lines."""
+        raw_lines = inspect.cleandoc(raw).splitlines() if isinstance(raw, str) else [str(ln).rstrip() for ln in raw]
+        cleaned: list[str] = []
+        for line in raw_lines:
+            if cls._FENCE_LINE_RE.match(line):
+                continue
+            rstripped = line.rstrip()
+            if not rstripped and (not cleaned or not cleaned[-1]):
+                continue
+            cleaned.append(rstripped)
+        while cleaned and not cleaned[-1]:
+            cleaned.pop()
+        return cleaned
+
+    def _render_examples_section(
+        self,
+        raw_examples: str | Sequence[str],
+        *,
+        boxed: bool,
+        outer_width: int,
+    ) -> str | None:
+        r"""Render terminal usage examples as a boxed panel or indented section."""
+        lines = self._strip_markdown_fences(raw_examples)
+        if not lines:
+            return None
+        styled_lines = [Colors.muted(ln) if ln.lstrip().startswith("#") else ln for ln in lines]
+        if boxed:
+            return Colors.box(
+                styled_lines,
+                title="📖 Examples",
+                width=outer_width,
+                padding=1,
+                box_style=self.box_style,
+                border_style=self.PANEL_BORDER_STYLE,
+                title_style=self.PANEL_TITLE_STYLE,
+            )
+        pad = " " * self.indent
+        heading = Colors.info(Colors.bold("📖 Examples:"))
+        indented = [f"{pad}{ln}" if ln else "" for ln in styled_lines]
+        return "\n".join((heading, *indented))
+
     def format_help(
         self,
         prog: str,
         *,
         description: str | None = None,
+        examples: str | Sequence[str] | None = None,
         epilog: str | None = None,
         scan_plan: ScanPlan | None = None,
         subcommands: Sequence[tuple[str, Sequence[str], str]] = (),
@@ -319,7 +364,9 @@ class HelpFormatter:
         Args:
             prog (str): Program or command path shown in the usage line.
             description (str | None): Introductory summary displayed under the usage line.
-            epilog (str | None): Closing notes or examples shown at the bottom.
+            examples (str | Sequence[str] | None): Optional usage examples (Markdown code fences
+                are stripped cleanly for terminal display).
+            epilog (str | None): Closing notes or links shown at the bottom.
             scan_plan (ScanPlan | None): Compiled [`ScanPlan`][clio.parser.ScanPlan] providing
                 positional arguments and options for this command.
             subcommands (Sequence[tuple[str, Sequence[str], str]]): Child command rows as
@@ -446,6 +493,11 @@ class HelpFormatter:
                         outer_width=outer_width,
                     )
                 )
+
+        if examples:
+            ex_panel = self._render_examples_section(examples, boxed=use_boxes, outer_width=outer_width)
+            if ex_panel is not None:
+                panels.append(ex_panel)
 
         body_blocks: list[str] = ["\n\n".join(header_blocks)]
         if panels:

@@ -1,6 +1,5 @@
 r"""Fluent GitHub-Flavored Markdown and Agent `SKILL.md` document builder (`MarkdownWriter`)."""
 
-import enum
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, ClassVar, Literal, Self
 
@@ -42,6 +41,17 @@ class MarkdownWriter:
         ("--schema", "Print JSON Schema specification and exit"),
         ("--help-md", "Print Markdown reference documentation and exit"),
         ("--skill", "Print Agent SKILL.md specification and exit"),
+    )
+    _ADMONITION_SECTIONS: ClassVar[tuple[tuple[str, str, str], ...]] = (
+        ("notes", "note", "Notes"),
+        ("tips", "tip", "Tips"),
+        ("important", "important", "Important"),
+        ("warnings", "warning", "Warnings"),
+    )
+    _TRAILING_SECTIONS: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("examples", "Examples"),
+        ("see_also", "See Also"),
+        ("references", "References"),
     )
 
     __slots__ = ("_blocks",)
@@ -86,19 +96,28 @@ class MarkdownWriter:
     def spec_default(spec: ParameterSpec) -> str:
         r"""Format a parameter's default value (or `*required*`) for a Markdown table cell.
 
+        Delegates to [`ParameterSpec.format_markdown_default`][clio.arg.ParameterSpec.format_markdown_default]
+        for platform-independent formatting of `Path`, `Enum`, stdlib value types, and collections.
+
         Args:
             spec (ParameterSpec): Parameter definition to format.
 
         Returns:
             str: Formatted default string or `*required*`.
         """
-        if spec.is_required:
-            return "*required*"
-        if not spec.has_default or spec.default is None:
-            return "`None`"
-        if isinstance(spec.default, enum.Enum):
-            return f"`{spec.default.value!r}`"
-        return f"`{spec.default!r}`"
+        return spec.format_markdown_default()
+
+    @classmethod
+    def spec_positional_row(cls, pos: ParameterSpec) -> tuple[str, str, str, str]:
+        r"""Build a 4-column `(Argument, Type, Default, Description)` row for a positional argument.
+
+        Args:
+            pos (ParameterSpec): Positional parameter specification.
+
+        Returns:
+            tuple[str, str, str, str]: Formatted 4-cell table row.
+        """
+        return (f"`{pos.name}`", cls.spec_type(pos), cls.spec_default(pos), cls.spec_description(pos))
 
     @classmethod
     def spec_description(cls, spec: ParameterSpec) -> str:
@@ -254,9 +273,42 @@ class MarkdownWriter:
         Returns:
             Self: This writer for method chaining.
         """
-        body = [f"    {line}" for line in lines]
-        if body:
+        raw_lines = list(lines)
+        if any(line.strip() for line in raw_lines):
+            body = [f"    {line}" if line else "" for line in raw_lines]
             self._blocks.append("\n".join((f'!!! {kind} "{title}"', *body)))
+        return self
+
+    def admonition_sections(self, sections: Mapping[str, str] | None) -> Self:
+        r"""Append Zensical/MkDocs admonition callouts for any present `notes`, `tips`, `important`, or `warnings`.
+
+        Args:
+            sections (Mapping[str, str] | None): Canonical prose sections mapping.
+
+        Returns:
+            Self: This writer for method chaining.
+        """
+        if not sections:
+            return self
+        for key, kind, title in self._ADMONITION_SECTIONS:
+            if body := sections.get(key, "").strip():
+                self.admonition(kind, title, body.splitlines())
+        return self
+
+    def trailing_sections(self, sections: Mapping[str, str] | None) -> Self:
+        r"""Append captioned Markdown sections for any present `examples`, `see_also`, or `references`.
+
+        Args:
+            sections (Mapping[str, str] | None): Canonical prose sections mapping.
+
+        Returns:
+            Self: This writer for method chaining.
+        """
+        if not sections:
+            return self
+        for key, title in self._TRAILING_SECTIONS:
+            if body := sections.get(key, "").strip():
+                self._blocks.append(f"**{title}**\n\n{body}")
         return self
 
     def rule(self) -> Self:
@@ -318,7 +370,7 @@ class MarkdownWriter:
         return self
 
     def positional_table(self, positionals: Sequence[ParameterSpec], *, title: str = "Positional Arguments") -> Self:
-        r"""Append a 3-column table of positional CLI arguments.
+        r"""Append a 4-column table of positional CLI arguments including defaults.
 
         Args:
             positionals (Sequence[ParameterSpec]): Positional parameter definitions.
@@ -329,8 +381,8 @@ class MarkdownWriter:
         """
         if not positionals:
             return self
-        rows = [(f"`{p.name}`", self.spec_type(p), self.spec_description(p)) for p in positionals]
-        return self.table(("Argument", "Type / Choices", "Description"), rows, title=title)
+        rows = [self.spec_positional_row(p) for p in positionals]
+        return self.table(("Argument", "Type / Choices", "Default", "Description"), rows, title=title)
 
     def option_table(
         self,
@@ -462,6 +514,7 @@ class MarkdownWriter:
         subcommands: Sequence[tuple[str, Sequence[str], str]],
         child_blocks: Sequence[str],
         extra_option_rows: Sequence[Sequence[str]] = (),
+        sections: Mapping[str, str] | None = None,
         epilog: str | None = None,
         subcommands_title: str = "Subcommands",
         subcommands_col: str = "Subcommand",
@@ -478,6 +531,8 @@ class MarkdownWriter:
             subcommands (Sequence[tuple[str, Sequence[str], str]]): Child command summary rows.
             child_blocks (Sequence[str]): Pre-rendered Markdown sections for nested child commands.
             extra_option_rows (Sequence[Sequence[str]]): Extra rows added to the options table.
+            sections (Mapping[str, str] | None): Canonical prose sections (`notes`, `tips`, `important`,
+                `warnings`, `examples`, `see_also`, `references`).
             epilog (str | None): Optional closing paragraph.
             subcommands_title (str): Caption for the subcommands table.
             subcommands_col (str): Header label for the first column of the subcommands table.
@@ -489,9 +544,11 @@ class MarkdownWriter:
             cls()
             .heading(heading, level=level)
             .paragraph(description)
+            .admonition_sections(sections)
             .code_block(usage, lang="text")
             .parameter_sections(positionals, options, extra_option_rows=extra_option_rows)
             .command_table(subcommands, col_label=subcommands_col, title=subcommands_title)
+            .trailing_sections(sections)
         )
         for child_md in child_blocks:
             writer.raw(child_md)

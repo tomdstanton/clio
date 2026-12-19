@@ -3,7 +3,9 @@ r"""Command-line argument metadata (`Arg`) and parameter type conversion and sch
 import dataclasses
 import enum
 import inspect
+import numbers
 import os
+import re
 import types
 from annotationlib import Format, ForwardRef, type_repr
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -687,6 +689,110 @@ class ParameterSpec:
         if self.arg_meta is not None and self.arg_meta.env and self.arg_meta.env in os.environ:
             return False
         return True
+
+    @classmethod
+    def normalize_default_scalar(cls, value: Any) -> Any:
+        r"""Convert a scalar default value into a clean, platform-independent CLI display value.
+
+        Unwraps `Enum` members, `os.PathLike` objects, `bytes`, compiled regex patterns,
+        numeric subclasses, and other CLI value types (`UUID`, `Decimal`, `IPv4Address`,
+        dates, custom classes) so documentation never prints platform-specific constructor
+        representations like `PosixPath('-')` or `Decimal('0.5')`.
+
+        Args:
+            value (Any): Scalar default value from a signature or `@dataclass` field.
+
+        Returns:
+            Any: Plain primitive (`bool`, `int`, `float`, `str`, `bytes`, or `None`).
+        """
+        match value:
+            case None | bool() | int() | float() | str():
+                return value
+            case enum.Enum():
+                return cls.normalize_default_scalar(value.value)
+            case os.PathLike():
+                raw = os.fspath(value)
+                return raw if isinstance(raw, str) else raw.decode("utf-8", "replace")
+            case bytes() | bytearray() | memoryview():
+                raw_bytes = bytes(value)
+                try:
+                    return raw_bytes.decode()
+                except UnicodeDecodeError:
+                    return raw_bytes
+            case re.Pattern():
+                return value.pattern
+            case numbers.Integral():
+                return int(value)
+            case numbers.Real():
+                return float(value)
+            case _:
+                return str(value)
+
+    def _normalized_collection_items(self, raw: Any) -> list[Any]:
+        r"""Normalize elements of a collection default, sorting unordered sets deterministically."""
+        items = [self.normalize_default_scalar(item) for item in raw]
+        if isinstance(raw, (set, frozenset)):
+            items.sort(key=str)
+        return items
+
+    def format_markdown_default(self) -> str:
+        r"""Format this parameter's default value (or `*required*`) for Markdown tables.
+
+        Unwraps single-item variadic defaults such as `(Path("-"),)` to `` `'-'` ``,
+        formats multi-item variadic defaults as `` `'a', 'b'` ``, formats empty variadic
+        defaults as `` `None` ``, and preserves fixed-length tuples such as `` `('localhost', 8080)` ``.
+
+        Returns:
+            str: Markdown-formatted default string or `*required*`.
+        """
+        if self.is_required:
+            return "*required*"
+        if not self.has_default or self.default is None:
+            return "`None`"
+        if self.fixed_tuple_types is not None and isinstance(self.default, (tuple, list)):
+            norm_tuple = tuple(self.normalize_default_scalar(item) for item in self.default)
+            return f"`{norm_tuple!r}`"
+        if self.is_variadic_collection or isinstance(self.default, (list, tuple, set, frozenset)):
+            items = self._normalized_collection_items(self.default)
+            if not items:
+                return "`None`"
+            if len(items) == 1:
+                return f"`{items[0]!r}`"
+            return f"`{', '.join(repr(item) for item in items)}`"
+        if isinstance(self.default, Mapping):
+            norm_map = {str(k): self.normalize_default_scalar(v) for k, v in self.default.items()}
+            return f"`{norm_map!r}`"
+        return f"`{self.normalize_default_scalar(self.default)!r}`"
+
+    def format_help_default(self) -> str | None:
+        r"""Format this parameter's default value for terminal `--help` `[default: ...]` hints.
+
+        Returns `None` when the parameter has no default, defaults to `None`, or defaults to
+        an empty string, empty mapping, or empty variadic collection.
+
+        Returns:
+            str | None: Clean display string for `[default: ...]`, or `None` to omit the badge.
+        """
+        if self.is_required or not self.has_default or self.default is None:
+            return None
+        if self.fixed_tuple_types is not None and isinstance(self.default, (tuple, list)):
+            norm_tuple = tuple(self.normalize_default_scalar(item) for item in self.default)
+            return str(norm_tuple)
+        if self.is_variadic_collection or isinstance(self.default, (list, tuple, set, frozenset)):
+            items = self._normalized_collection_items(self.default)
+            if not items:
+                return None
+            if len(items) == 1:
+                return str(items[0])
+            return ", ".join(str(item) for item in items)
+        if isinstance(self.default, Mapping):
+            if not self.default:
+                return None
+            return str({str(k): self.normalize_default_scalar(v) for k, v in self.default.items()})
+        norm = self.normalize_default_scalar(self.default)
+        if norm == "":
+            return None
+        return str(norm)
 
     @classmethod
     def _annotation_to_json_schema(cls, ann: Any) -> dict[str, Any]:

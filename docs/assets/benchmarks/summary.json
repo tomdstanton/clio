@@ -167,7 +167,7 @@
       "struct_name": "DocstringSpec",
       "module_name": "clio.docstr",
       "role": "Parsed docstring summary, body, and parameter map",
-      "size_bytes": 64,
+      "size_bytes": 72,
       "unslotted_size_bytes": 344,
       "is_frozen": true,
       "has_slots": true
@@ -230,7 +230,7 @@
       "struct_name": "CommandSpec",
       "module_name": "clio.plan",
       "role": "Cached command specification (name, help, ScanPlan, CallPlan)",
-      "size_bytes": 88,
+      "size_bytes": 96,
       "unslotted_size_bytes": 344,
       "is_frozen": true,
       "has_slots": true
@@ -248,7 +248,7 @@
       "struct_name": "CliConfig",
       "module_name": "clio.cli",
       "role": "Immutable root CLI configuration and behavior flags",
-      "size_bytes": 96,
+      "size_bytes": 104,
       "unslotted_size_bytes": 344,
       "is_frozen": true,
       "has_slots": true

@@ -107,11 +107,10 @@ class Runner:
         ```
     """
 
-    _EPILOG: ClassVar[str] = (
-        "Examples:\n"
-        "  clio path/to/script.py:my_fn --dry-run --json --count 3\n"
-        "  clio path/to/script.py --help-md\n"
-        "  clio my_pkg.tools:Cls.method --schema"
+    _EXAMPLES: ClassVar[tuple[str, ...]] = (
+        "clio path/to/script.py:my_fn --dry-run --json --count 3",
+        "clio path/to/script.py --help-md",
+        "clio my_pkg.tools:Cls.method --schema",
     )
     _POSITIONALS: ClassVar[tuple[ParameterSpec, ...]] = (
         ParameterSpec(
@@ -516,10 +515,12 @@ class Runner:
             )
 
         mod_desc, _ = DocstringParser.parse_description(module)
+        mod_sections = DocstringParser.parse_sections(module)
         return Cli(
             prog=prog or cls._default_module_prog(spec),
             description=mod_desc or None,
             commands=discovered,
+            sections=mod_sections or None,
             catch_exceptions=(Exception,),
             enable_agent_flags=enable_agent_flags,
             agent_mode=agent_mode,
@@ -598,7 +599,7 @@ class Runner:
         return formatter.format_help(
             "clio",
             description="Zero-edit agent-native CLI target runner for Python functions, classes, and modules.",
-            epilog=cls._EPILOG,
+            examples=cls._EXAMPLES,
             scan_plan=cls._SCAN_PLAN,
             subcommands=(),
             has_version=True,

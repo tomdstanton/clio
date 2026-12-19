@@ -4,9 +4,11 @@ import annotationlib
 import dataclasses
 import inspect
 import re
+import textwrap
 import types
 from abc import ABC
 from annotationlib import Format, ForwardRef
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from inspect import Parameter, Signature
@@ -139,13 +141,15 @@ class _PendingDcNode:
 
 @dataclass(frozen=True, slots=True)
 class DocstringSpec:
-    r"""Cached summary of a class or function's docstring text and parameter definitions.
+    r"""Cached summary of a class or function's docstring text, prose sections, and parameter definitions.
 
     Attributes:
-        description (str): Full introductory description with `Args:`/`Returns:` sections removed.
+        description (str): Full introductory description with structured docstring sections removed.
         help_text (str): Short first-line summary shown in subcommand overview tables.
         parameters (Mapping[str, str]): Read-only map from parameter names to their help text.
         specs (tuple[ParameterSpec, ...]): Ordered tuple of CLI parameter specifications.
+        sections (Mapping[str, str]): Read-only map of parsed prose sections (`"notes"`, `"tips"`,
+            `"important"`, `"warnings"`, `"examples"`, `"see_also"`, `"references"`).
 
     Examples:
         ```python
@@ -166,6 +170,12 @@ class DocstringSpec:
     help_text: str = ""
     parameters: Mapping[str, str] = field(default_factory=dict)
     specs: tuple[ParameterSpec, ...] = ()
+    sections: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def examples(self) -> str:
+        r"""Extracted `Examples:` section body, or `""` if none was defined."""
+        return self.sections.get("examples", "")
 
 
 class DocstringParser:
@@ -194,20 +204,41 @@ class DocstringParser:
 
     _CACHE: ClassVar[dict[Any, dict[str, str]]] = {}
     _DESC_CACHE: ClassVar[dict[Any, tuple[str, str]]] = {}
+    _SECTION_CACHE: ClassVar[dict[Any, dict[str, str]]] = {}
     _SPEC_CACHE: ClassVar[dict[Any, tuple[ParameterSpec, ...]]] = {}
     _DOC_SPEC_CACHE: ClassVar[dict[Any, DocstringSpec]] = {}
     _SIG_CACHE: ClassVar[dict[Any, tuple[Signature, dict[str, Any]]]] = {}
 
+    _PROSE_SECTION_MAP: ClassVar[Mapping[str, str]] = {
+        "note": "notes",
+        "notes": "notes",
+        "tip": "tips",
+        "tips": "tips",
+        "important": "important",
+        "warning": "warnings",
+        "warnings": "warnings",
+        "caution": "warnings",
+        "example": "examples",
+        "examples": "examples",
+        "see also": "see_also",
+        "see_also": "see_also",
+        "reference": "references",
+        "references": "references",
+    }
+    _ALL_SECTION_HEADERS: ClassVar[frozenset[str]] = frozenset(
+        "args arguments parameters returns yields raises attributes".split()
+    ) | {"keyword args", "keyword arguments", *_PROSE_SECTION_MAP}
+    _FENCE_OPEN_RE: ClassVar[re.Pattern[str]] = re.compile(r"^(`{3,}|~{3,})[^`~]*$")
     _SECTION_SPLIT_RE: ClassVar[re.Pattern[str]] = re.compile(
         r"(?:^|\n)[ \t]*(?:"
-        r"(?:Args|Arguments|Parameters|Keyword Args|Keyword Arguments|Returns|Yields|Raises|Attributes|Note|Notes|Example|Examples|See Also|References|Warnings):[ \t]*(?:\n|$)"
+        r"(?:Args|Arguments|Parameters|Keyword Args|Keyword Arguments|Returns|Yields|Raises|Attributes|Note|Notes|Tip|Tips|Important|Caution|Example|Examples|See Also|Reference|References|Warning|Warnings):[ \t]*(?:\n|$)"
         r"|"
-        r"(?:Parameters|Returns|Yields|Raises|Attributes|See Also|Notes|References|Examples|Warnings)[ \t]*\n[ \t]*-+(?:\n|$)"
+        r"(?:Parameters|Returns|Yields|Raises|Attributes|See Also|Note|Notes|Tip|Tips|Important|Caution|Reference|References|Example|Examples|Warning|Warnings)[ \t]*\n[ \t]*-+(?:\n|$)"
         r")",
         re.DOTALL,
     )
     _NUMPY_SECTION_RE: ClassVar[re.Pattern[str]] = re.compile(
-        r"(?:Parameters|Attributes)\s*\n\s*-+\s*\n(?P<content>.*?)(?=\n\s*(?:Parameters|Returns|Yields|Attributes|Raises|See Also|Notes|References|Examples|Warnings)\s*\n\s*-+|$)",
+        r"(?:Parameters|Attributes)\s*\n\s*-+\s*\n(?P<content>.*?)(?=\n\s*(?:Parameters|Returns|Yields|Attributes|Raises|See Also|Note|Notes|Tip|Tips|Important|Caution|Reference|References|Example|Examples|Warning|Warnings)\s*\n\s*-+|$)",
         re.DOTALL,
     )
     _NUMPY_ITEM_RE: ClassVar[re.Pattern[str]] = re.compile(
@@ -215,7 +246,7 @@ class DocstringParser:
         re.MULTILINE,
     )
     _GOOGLE_SECTION_RE: ClassVar[re.Pattern[str]] = re.compile(
-        r"(?:Args|Arguments|Parameters|Keyword Args|Keyword Arguments|Attributes):\s*\n(?P<content>.*?)(?=\n\s*(?:Args|Arguments|Parameters|Keyword Args|Keyword Arguments|Returns|Yields|Raises|Attributes|Note|Notes|Example|Examples|See Also|References|Warnings):\s*\n|$)",
+        r"(?:Args|Arguments|Parameters|Keyword Args|Keyword Arguments|Attributes):\s*\n(?P<content>.*?)(?=\n\s*(?:Args|Arguments|Parameters|Keyword Args|Keyword Arguments|Returns|Yields|Raises|Attributes|Note|Notes|Tip|Tips|Important|Caution|Example|Examples|See Also|Reference|References|Warning|Warnings):\s*\n|$)",
         re.DOTALL,
     )
     _GOOGLE_ITEM_RE: ClassVar[re.Pattern[str]] = re.compile(
@@ -225,26 +256,199 @@ class DocstringParser:
 
     @classmethod
     def clear_cache(cls) -> None:
-        r"""Clear all cached docstrings, signatures, and compiled parameter specifications."""
-        cls._CACHE.clear()
-        cls._DESC_CACHE.clear()
-        cls._SPEC_CACHE.clear()
-        cls._DOC_SPEC_CACHE.clear()
-        cls._SIG_CACHE.clear()
+        r"""Clear all cached docstrings, sections, signatures, and compiled parameter specifications."""
+        for cache in (
+            cls._CACHE,
+            cls._DESC_CACHE,
+            cls._SECTION_CACHE,
+            cls._SPEC_CACHE,
+            cls._DOC_SPEC_CACHE,
+            cls._SIG_CACHE,
+        ):
+            cache.clear()
+
+    @classmethod
+    def normalize_section_key(cls, name: str) -> str | None:
+        r"""Normalize a Google/NumPy section heading into a canonical section key.
+
+        Args:
+            name (str): Raw heading name (such as `"Example"`, `"Notes"`, `"Caution"`, or `"See Also"`).
+
+        Returns:
+            str | None: Canonical key (`"notes"`, `"tips"`, `"important"`, `"warnings"`,
+                `"examples"`, `"see_also"`, `"references"`), or `None` if unrecognized.
+        """
+        cleaned = name.strip().rstrip(":").lower().replace("-", " ")
+        return cls._PROSE_SECTION_MAP.get(cleaned)
 
     @staticmethod
-    def _is_ignored_base(base: type[Any]) -> bool:
+    def normalize_examples(examples: str | Sequence[str] | None) -> str:
+        r"""Normalize `examples` input into clean Markdown text.
+
+        Strings are dedented and treated as Markdown (preserving fenced code blocks and prose);
+        a sequence of shell command strings is joined and wrapped in a ```` ```bash ```` block.
+
+        Args:
+            examples (str | Sequence[str] | None): Raw Markdown string, list of CLI commands, or `None`.
+
+        Returns:
+            str: Clean Markdown text, or `""` when empty.
+        """
+        if examples is None:
+            return ""
+        if isinstance(examples, str):
+            return inspect.cleandoc(examples).strip()
+        lines = [str(line).rstrip() for line in examples if str(line).strip()]
+        if not lines:
+            return ""
+        return "```bash\n" + "\n".join(lines) + "\n```"
+
+    @classmethod
+    def merge_sections(
+        cls,
+        base: Mapping[str, str] | None = None,
+        *,
+        overrides: Mapping[str, str] | None = None,
+        examples: str | Sequence[str] | None = None,
+    ) -> Mapping[str, str]:
+        r"""Combine base docstring sections with explicit `sections` and `examples` overrides.
+
+        Setting an override to `""` (or `examples=""` / `examples=()`) removes that section
+        from the merged result.
+
+        Args:
+            base (Mapping[str, str] | None): Base sections extracted from docstrings.
+            overrides (Mapping[str, str] | None): Explicit per-section overrides.
+            examples (str | Sequence[str] | None): Explicit `examples` string or command sequence override.
+
+        Returns:
+            Mapping[str, str]: Read-only mapping of canonical section keys to Markdown bodies.
+        """
+        merged: dict[str, str] = {}
+        for mapping in (base, overrides):
+            for raw_key, raw_val in (mapping or {}).items():
+                key = cls.normalize_section_key(raw_key) or raw_key.strip().lower()
+                if val := inspect.cleandoc(raw_val).strip():
+                    merged[key] = val
+                else:
+                    merged.pop(key, None)
+        if examples is not None:
+            if norm_ex := cls.normalize_examples(examples):
+                merged["examples"] = norm_ex
+            else:
+                merged.pop("examples", None)
+        return types.MappingProxyType(merged)
+
+    @classmethod
+    def _extract_doc_sections(cls, doc: str) -> dict[str, str]:
+        r"""Parse all Google/NumPy prose sections from a single cleaned docstring."""
+        lines = doc.splitlines()
+        found: dict[str, list[str]] = {}
+        current_key: str | None = None
+        current_lines: list[str] = []
+        fence_char, fence_len, idx, total = "", 0, 0, len(lines)
+
+        while idx < total:
+            line = lines[idx]
+            stripped = line.lstrip()
+            if fence_char:
+                if current_key is not None:
+                    current_lines.append(line)
+                close_cand = stripped.rstrip()
+                if close_cand and len(close_cand) >= fence_len and set(close_cand) == {fence_char}:
+                    fence_char, fence_len = "", 0
+                idx += 1
+                continue
+
+            next_header: str | None = None
+            step = 1
+            if line == stripped:
+                rstripped = line.rstrip()
+                if rstripped.endswith(":") and (cand := rstripped[:-1].strip().lower()) in cls._ALL_SECTION_HEADERS:
+                    next_header = cand
+                elif idx + 1 < total and (cand := rstripped.lower()) in cls._ALL_SECTION_HEADERS:
+                    underline = lines[idx + 1].strip()
+                    if len(underline) >= 3 and set(underline) == {"-"}:
+                        next_header, step = cand, 2
+
+            if next_header is not None:
+                if current_key is not None and (body := textwrap.dedent("\n".join(current_lines)).strip()):
+                    found.setdefault(current_key, []).append(body)
+                current_key, current_lines = cls._PROSE_SECTION_MAP.get(next_header), []
+                idx += step
+                continue
+
+            if current_key is not None:
+                current_lines.append(line)
+            if (fence_match := cls._FENCE_OPEN_RE.match(stripped)) is not None:
+                token = fence_match.group(1)
+                fence_char, fence_len = token[0], len(token)
+            idx += 1
+
+        if current_key is not None and (body := textwrap.dedent("\n".join(current_lines)).strip()):
+            found.setdefault(current_key, []).append(body)
+        return {k: "\n\n".join(parts) for k, parts in found.items()}
+
+    @classmethod
+    def parse_sections(cls, target: Any) -> dict[str, str]:
+        r"""Extract and cache Google/NumPy prose sections from a class, module, or callable.
+
+        Recognizes `Notes`, `Tips`, `Important`, `Warnings`/`Caution`, `Examples`, `See Also`,
+        and `References` while ignoring lines inside fenced code blocks. For classes, sections
+        in the class docstring take precedence and fall back to `__init__`, `__call__`, or
+        parent classes for any omitted sections.
+
+        Args:
+            target (Any): Class, module, or callable whose docstrings should be parsed.
+
+        Returns:
+            dict[str, str]: Mapping from canonical section keys to dedented Markdown bodies.
+
+        Examples:
+            ```python
+            from clio.docstr import DocstringParser
+
+
+            def run_job() -> None:
+                '''Run a batch job.'''
+
+
+            run_job.__doc__ = "Run a batch job.\n\nNotes:\n    Safe to re-run.\n"
+            assert DocstringParser.parse_sections(run_job)["notes"] == "Safe to re-run."
+            ```
+        """
+        key = cls._cache_key(target)
+        if key is not None and (cached := cls._SECTION_CACHE.get(key)) is not None:
+            return dict(cached)
+
+        sections: dict[str, str] = {}
+        for doc in cls._iter_docstrings(target):
+            for sec_key, body in cls._extract_doc_sections(doc).items():
+                sections.setdefault(sec_key, body)
+
+        if key is not None:
+            cls._SECTION_CACHE[key] = sections
+        return dict(sections)
+
+    _IGNORED_BASES: ClassVar[frozenset[str]] = frozenset(
+        "BaseCommand Command CommandGroup DataclassCommand FunctionCommand BoundMethodCommand".split()
+    )
+
+    @classmethod
+    def _is_ignored_base(cls, base: type[Any]) -> bool:
         r"""Check whether a base class in MRO should be ignored during docstring resolution."""
-        if base in (object, ABC):
-            return True
-        return base.__name__ in (
-            "BaseCommand",
-            "Command",
-            "CommandGroup",
-            "DataclassCommand",
-            "FunctionCommand",
-            "BoundMethodCommand",
-        ) and base.__module__.startswith("clio")
+        return base in (object, ABC) or (base.__name__ in cls._IGNORED_BASES and base.__module__.startswith("clio"))
+
+    @staticmethod
+    def _eval_owner(target: Any, owner: Any = None, fallback: Any = None) -> Any:
+        r"""Resolve the evaluation namespace owner for forward-reference evaluation."""
+        if owner is not None:
+            return owner
+        if isinstance(target, type):
+            return target
+        if inspect.ismethod(target):
+            return target.__self__ if isinstance(target.__self__, type) else type(target.__self__)
+        return target if fallback is None else fallback
 
     @staticmethod
     def _is_clio_command_cls(target: type[Any]) -> bool:
@@ -283,14 +487,7 @@ class DocstringParser:
         """
         raw_fn = target.__func__ if inspect.ismethod(target) else target
         fn = raw_fn if isinstance(raw_fn, type) else inspect.unwrap(raw_fn)
-        eval_owner: Any = owner
-        if eval_owner is None:
-            if isinstance(target, type):
-                eval_owner = target
-            elif inspect.ismethod(target):
-                eval_owner = target.__self__ if isinstance(target.__self__, type) else type(target.__self__)
-            else:
-                eval_owner = fn
+        eval_owner = cls._eval_owner(target, owner, fn)
 
         try:
             raw_hints = annotationlib.get_annotations(fn, format=Format.FORWARDREF)
@@ -324,14 +521,7 @@ class DocstringParser:
         """
         raw_fn = callable_obj.__func__ if inspect.ismethod(callable_obj) else callable_obj
         fn = inspect.unwrap(raw_fn)
-        eval_owner: Any = owner
-        if eval_owner is None:
-            if inspect.ismethod(callable_obj):
-                eval_owner = (
-                    callable_obj.__self__ if isinstance(callable_obj.__self__, type) else type(callable_obj.__self__)
-                )
-            else:
-                eval_owner = fn
+        eval_owner = cls._eval_owner(callable_obj, owner, fn)
         cache_key = (eval_owner, fn)
         if (cached := cls._SIG_CACHE.get(cache_key)) is not None:
             return cached
@@ -687,14 +877,7 @@ class DocstringParser:
         r"""Introspect a single callable into pending leaf candidates and parameter `@dataclass` trees."""
         unwrapped = inspect.unwrap(callable_obj)
         is_async = inspect.iscoroutinefunction(callable_obj) or inspect.iscoroutinefunction(unwrapped)
-        eval_owner: Any = owner
-        if eval_owner is None:
-            if inspect.ismethod(callable_obj):
-                eval_owner = (
-                    callable_obj.__self__ if isinstance(callable_obj.__self__, type) else type(callable_obj.__self__)
-                )
-            else:
-                eval_owner = unwrapped
+        eval_owner = cls._eval_owner(callable_obj, owner, unwrapped)
 
         sig, type_hints = cls.inspect_callable(callable_obj, owner=eval_owner)
         param_docs = cls.parse_parameters(callable_obj if doc_source is None else doc_source)
@@ -800,18 +983,12 @@ class DocstringParser:
             else:
                 leaf.final_name = "_".join((*leaf.explicit_segments, leaf.field_name))
 
-        counts: dict[str, int] = {}
-        for leaf in entries:
-            k = cls._normalize_flag_key(leaf.final_name)
-            counts[k] = counts.get(k, 0) + 1
+        counts = Counter(cls._normalize_flag_key(lf.final_name) for lf in entries)
         for leaf in entries:
             if leaf.is_unpacked and counts[cls._normalize_flag_key(leaf.final_name)] > 1 and leaf.path_segments:
                 leaf.final_name = "_".join((*leaf.path_segments, leaf.field_name))
 
-        recount: dict[str, int] = {}
-        for leaf in entries:
-            k = cls._normalize_flag_key(leaf.final_name)
-            recount[k] = recount.get(k, 0) + 1
+        recount = Counter(cls._normalize_flag_key(lf.final_name) for lf in entries)
         used: set[str] = {cls._normalize_flag_key(lf.final_name) for lf in entries if not lf.is_unpacked}
         for leaf in entries:
             if not leaf.is_unpacked:
@@ -1029,25 +1206,16 @@ class DocstringParser:
             )
 
         self_node, self_leaves = cls._unpack_dataclass(
-            self_dc_cls,
-            is_root_dc=True,
-            only_coercible=False,
-            source="init",
+            self_dc_cls, is_root_dc=True, only_coercible=False, source="init"
         )
-        (
-            kept_init,
-            kept_call,
-            filtered_pos,
-            filtered_kw,
-            overlapped_init_only,
-            skip_init_fields,
-            req_overrides,
-        ) = cls._fuse_pending_entries(
-            self_leaves,
-            call_leaves,
-            init_direct_leaves=self_node.direct_leaves,
-            call_pos_params=pos_params,
-            call_kw_params=kw_params,
+        kept_init, kept_call, filtered_pos, filtered_kw, overlapped_init_only, skip_init_fields, req_overrides = (
+            cls._fuse_pending_entries(
+                self_leaves,
+                call_leaves,
+                init_direct_leaves=self_node.direct_leaves,
+                call_pos_params=pos_params,
+                call_kw_params=kw_params,
+            )
         )
 
         combined = [*kept_init, *kept_call]
@@ -1110,30 +1278,13 @@ class DocstringParser:
             )
 
         init_leaves, init_dc_nodes, init_pos, init_kw, init_var_kw, _ = cls._extract_callable_entries(
-            owner_cls.__init__,
-            owner=owner_cls,
-            doc_source=owner_cls,
-            source="init",
+            owner_cls.__init__, owner=owner_cls, doc_source=owner_cls, source="init"
         )
         call_leaves, call_dc_nodes, call_pos, call_kw, call_var_kw, call_async = cls._extract_callable_entries(
-            raw_method,
-            owner=owner_cls,
-            doc_source=raw_method,
-            source="call",
+            raw_method, owner=owner_cls, doc_source=raw_method, source="call"
         )
-        (
-            kept_init,
-            kept_call,
-            filtered_call_pos,
-            filtered_call_kw,
-            overlapped_init_only,
-            skip_init_fields,
-            _,
-        ) = cls._fuse_pending_entries(
-            init_leaves,
-            call_leaves,
-            call_pos_params=call_pos,
-            call_kw_params=call_kw,
+        kept_init, kept_call, filtered_call_pos, filtered_call_kw, overlapped_init_only, skip_init_fields, _ = (
+            cls._fuse_pending_entries(init_leaves, call_leaves, call_pos_params=call_pos, call_kw_params=call_kw)
         )
 
         combined = [*kept_init, *kept_call]
@@ -1245,14 +1396,8 @@ class DocstringParser:
             return specs
 
         callable_obj = cls._resolve_callable(target)
-        eval_owner: Any = (
-            target
-            if isinstance(target, type)
-            else (
-                callable_obj.__self__
-                if inspect.ismethod(callable_obj) and isinstance(callable_obj.__self__, type)
-                else (type(callable_obj.__self__) if inspect.ismethod(callable_obj) else inspect.unwrap(callable_obj))
-            )
+        eval_owner = (
+            target if isinstance(target, type) else cls._eval_owner(callable_obj, None, inspect.unwrap(callable_obj))
         )
         specs = cls.get_callable_specs(callable_obj, owner=eval_owner, doc_source=target)
 
@@ -1297,6 +1442,7 @@ class DocstringParser:
 
         description, help_text = cls.parse_description(target)
         params = cls.parse_parameters(target)
+        sections = cls.parse_sections(target)
         specs = tuple(cls.get_parameter_specs(target))
         merged_params = dict(params)
         for s in specs:
@@ -1308,6 +1454,7 @@ class DocstringParser:
             help_text=help_text,
             parameters=types.MappingProxyType(merged_params),
             specs=specs,
+            sections=types.MappingProxyType(sections),
         )
         if key is not None:
             cls._DOC_SPEC_CACHE[key] = result

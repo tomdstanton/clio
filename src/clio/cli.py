@@ -216,6 +216,8 @@ class CliConfig:
         package_meta (PackageMeta | None): Auto-loaded package metadata, when available.
         enable_agent_flags (bool): Whether built-in automation flags (`--json`, `--dry-run`, `--schema`,
             `--help-md`, `--skill`) are enabled.
+        sections (Mapping[str, str]): Merged top-level documentation sections (`notes`, `tips`,
+            `important`, `warnings`, `examples`, `see_also`, `references`).
 
     Examples:
         ```python
@@ -234,6 +236,12 @@ class CliConfig:
     formatter: HelpFormatter = HelpFormatter.DEFAULT
     package_meta: PackageMeta | None = None
     enable_agent_flags: bool = False
+    sections: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def examples(self) -> str:
+        r"""Resolved top-level `examples` section Markdown body, or `""` when none is defined."""
+        return self.sections.get("examples", "")
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,6 +364,8 @@ class Cli:
         package: str | None = None,
         *,
         command: CommandTarget | None = None,
+        examples: str | Sequence[str] | None = None,
+        sections: Mapping[str, str] | None = None,
         enable_agent_flags: bool = False,
         agent_mode: bool | None = None,
     ) -> None:
@@ -374,6 +384,11 @@ class Cli:
                 [`Command`][clio.command.Command] subclasses, or [`CommandGroup`][clio.command.CommandGroup]s).
             package (str | None): Installed package name to auto-populate `prog`, `description`, and `version`.
             command (CommandTarget | None): Single root command for tools without subcommands.
+            examples (str | Sequence[str] | None): Usage examples shown in `--help` and Markdown docs.
+                Strings are rendered as Markdown; sequences of shell commands are fenced in ```` ```bash ````.
+                Pass `""` or `()` to suppress inherited docstring examples.
+            sections (Mapping[str, str] | None): Optional top-level documentation sections keyed by
+                `notes`, `tips`, `important`, `warnings`, `examples`, `see_also`, or `references`.
             enable_agent_flags (bool): Opt in to built-in `--json`, `--dry-run`, `--schema`,
                 `--help-md`, and `--skill` flags.
             agent_mode (bool | None): Explicitly enable (`True`) or disable (`False`) compact output mode.
@@ -390,10 +405,13 @@ class Cli:
         candidate_pkg = package if package is not None else self._infer_package(prog)
         pkg_meta = PackageMeta.resolve(candidate_pkg) if candidate_pkg else None
 
-        if description is None and type(self) is not Cli:
-            parsed_desc, _ = DocstringParser.parse_description(type(self))
-            if parsed_desc:
-                description = parsed_desc
+        cli_doc_sections: dict[str, str] = {}
+        if type(self) is not Cli:
+            if description is None:
+                parsed_desc, _ = DocstringParser.parse_description(type(self))
+                if parsed_desc:
+                    description = parsed_desc
+            cli_doc_sections = DocstringParser.parse_sections(type(self))
 
         if pkg_meta is not None:
             prog = prog or pkg_meta.name or None
@@ -403,6 +421,10 @@ class Cli:
         self._root_entry: _LazyCommandEntry | None = _LazyCommandEntry(command) if command is not None else None
         self._entries: list[_LazyCommandEntry] = []
         self._route_map: dict[str, _LazyCommandEntry] = {}
+        self._cli_doc_sections: Mapping[str, str] = cli_doc_sections
+        self._sections_override: Mapping[str, str] | None = sections
+        self._examples_override: str | Sequence[str] | None = examples
+        merged_sections = DocstringParser.merge_sections(cli_doc_sections, overrides=sections, examples=examples)
 
         self.config = CliConfig(
             prog=prog,
@@ -413,6 +435,7 @@ class Cli:
             formatter=formatter,
             package_meta=pkg_meta,
             enable_agent_flags=enable_agent_flags,
+            sections=merged_sections,
         )
         self.prog: str = (
             self.config.prog
@@ -532,6 +555,17 @@ class Cli:
             self.prog, positionals=positionals, has_options=True, has_subcommands=has_subs
         )
 
+    def _effective_sections(self, root_cmd: BaseCommand | None = None) -> Mapping[str, str]:
+        r"""Resolve effective top-level prose sections, inheriting any single root command's sections."""
+        if root_cmd is None:
+            return self.config.sections
+        base = DocstringParser.merge_sections(root_cmd.resolved_sections(), overrides=self._cli_doc_sections)
+        return DocstringParser.merge_sections(
+            base,
+            overrides=self._sections_override,
+            examples=self._examples_override,
+        )
+
     def format_help(self) -> str:
         r"""Render the full terminal help screen for this CLI.
 
@@ -547,10 +581,12 @@ class Cli:
             desc = self.config.description
             scan_plan = None
             sub_rows = tuple((entry.name, entry.aliases, entry.summary()) for entry in self._entries)
+        eff_sections = self._effective_sections(root_cmd)
         return self.config.formatter.format_help(
             self.prog,
             description=desc,
             epilog=self.config.epilog,
+            examples=eff_sections.get("examples"),
             scan_plan=scan_plan,
             subcommands=sub_rows,
             subcommands_title="💬 Commands",
@@ -577,8 +613,15 @@ class Cli:
         prog = self.prog
         root_cmd = self.root_command
         desc_text = self.config.description or (root_cmd.description if root_cmd is not None else None)
+        eff_sections = self._effective_sections(root_cmd)
         title = f"`{prog}` `v{self.config.version}`" if self.config.version else f"`{prog}`"
-        md = MarkdownWriter().heading(title, level=heading_level).paragraph(desc_text).code_block(self.format_usage())
+        md = (
+            MarkdownWriter()
+            .heading(title, level=heading_level)
+            .paragraph(desc_text)
+            .admonition_sections(eff_sections)
+            .code_block(self.format_usage())
+        )
 
         if root_cmd is not None:
             scan_plan = root_cmd.get_scan_plan()
@@ -588,6 +631,7 @@ class Cli:
                 enable_agent_flags=self.config.enable_agent_flags,
             )
             md.parameter_sections(scan_plan.positionals, scan_plan.options, extra_option_rows=extra_rows)
+            md.trailing_sections(eff_sections)
         else:
             global_rows = MarkdownWriter.global_option_rows(
                 version=self.config.version, enable_agent_flags=self.config.enable_agent_flags
@@ -597,6 +641,7 @@ class Cli:
             md.command_table(
                 [(c.name, c.aliases, c.help_text or c.description) for c in resolved_cmds], anchor_prefix=prog
             )
+            md.trailing_sections(eff_sections)
             for cmd in resolved_cmds:
                 md.raw(
                     cmd.to_markdown(

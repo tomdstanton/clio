@@ -1,0 +1,28 @@
+:root,
+[data-md-color-scheme="default"] {
+  --clio-chart-bg: #ffffff;
+  --clio-chart-plot: #faf8ff;
+  --clio-chart-grid: #e2e8f0;
+  --clio-chart-axis: #cbd5e1;
+  --clio-chart-text: #334155;
+}
+
+[data-md-color-scheme="slate"] {
+  --clio-chart-bg: #0f172a;
+  --clio-chart-plot: #162033;
+  --clio-chart-grid: #1e293b;
+  --clio-chart-axis: #334155;
+  --clio-chart-text: #e2e8f0;
+}
+
+.clio-xy-card {
+  margin: 1.25rem 0;
+  padding: 0.75rem 1rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--clio-chart-grid);
+  background: var(--clio-chart-bg);
+}
+
+.clio-xy-chart {
+  width: 100%;
+}

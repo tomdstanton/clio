@@ -1,0 +1,293 @@
+{
+  "python_version": "Python 3.14.3 (CPython)",
+  "platform": "Darwin 25.5.0 (arm64)",
+  "cases": [
+    {
+      "case_id": "cmd_subclass_def",
+      "name": "Command Subclass Definition",
+      "short_label": "Command Subclass Def",
+      "category": "Compile",
+      "description": "Define a `Command` subclass with deferred type annotations.",
+      "max_median_us": 100.0
+    },
+    {
+      "case_id": "spec_compile_cold",
+      "name": "Cold CommandSpec Compilation",
+      "short_label": "Cold CommandSpec Compile",
+      "category": "Compile",
+      "description": "Single-pass cold introspection (annotations + `ScanPlan.compile` + `CallPlan.compile`).",
+      "max_median_us": 750.0
+    },
+    {
+      "case_id": "cmd_init_warm",
+      "name": "Warm Command Instantiation",
+      "short_label": "Warm Command Init",
+      "category": "Runtime",
+      "description": "Instantiate a `Command` subclass when `CommandSpec` is already cached on the class.",
+      "max_median_us": 25.0
+    },
+    {
+      "case_id": "dataclass_binding_compile",
+      "name": "DataclassCommand Spec Compilation",
+      "short_label": "DataclassCommand Compile",
+      "category": "Compile",
+      "description": "Wrap a `@dataclass(frozen=True, slots=True)` via `Command.from_dataclass()` with cached `DocstringSpec`.",
+      "max_median_us": 400.0
+    },
+    {
+      "case_id": "cli_build_tree",
+      "name": "Lazy CLI Route Indexing",
+      "short_label": "Lazy CLI Route Index",
+      "category": "Build",
+      "description": "Construct `Cli` and lazily index `Command`, `CommandGroup`, and `@dataclass` routes without inspecting unused commands.",
+      "max_median_us": 100.0
+    },
+    {
+      "case_id": "cli_run_dispatch",
+      "name": "ScanPlan Parse & CallPlan Dispatch",
+      "short_label": "ScanPlan + CallPlan Run",
+      "category": "Runtime",
+      "description": "End-to-end `cli.run([...])` native `ScanPlan.parse()` and fast-path `CallPlan.invoke()` dispatch.",
+      "max_median_us": 150.0
+    },
+    {
+      "case_id": "cli_run_dataclass",
+      "name": "Frozen @dataclass CLI Hydration",
+      "short_label": "Frozen @dataclass Run",
+      "category": "Runtime",
+      "description": "End-to-end `cli.run([...])` building a `@dataclass(frozen=True, slots=True)` command payload.",
+      "max_median_us": 150.0
+    },
+    {
+      "case_id": "recursive_dataclass_unpack",
+      "name": "Recursive @dataclass Unpacking",
+      "short_label": "Recursive @dataclass Run",
+      "category": "Runtime",
+      "description": "End-to-end `cli.run([...])` building nested `@dataclass` parameters with auto-prefixing and optional `| None` activation.",
+      "max_median_us": 250.0
+    },
+    {
+      "case_id": "stream_io_json_encode",
+      "name": "Binary UTF-8 StreamIO JSON Emit",
+      "short_label": "Binary StreamIO JSON",
+      "category": "Agent I/O",
+      "description": "Single-pass C `JSONEncoder` serialization of `AgentResult` (`@dataclass` + UTF-8 + captured TSV) to `io.BytesIO`.",
+      "max_median_us": 250.0
+    },
+    {
+      "case_id": "color_style_render",
+      "name": "Style Composition & ANSI Helpers",
+      "short_label": "Style & ANSI Helpers",
+      "category": "Runtime",
+      "description": "Compose frozen `Style` objects, format text, and compute `Colors.visible_len()`.",
+      "max_median_us": 25.0
+    },
+    {
+      "case_id": "cli_to_markdown",
+      "name": "Zero-Dependency Markdown Generation",
+      "short_label": "Markdown Docs Render",
+      "category": "Docs",
+      "description": "Render complete CLI reference documentation via `cli.to_markdown()`.",
+      "max_median_us": 600.0
+    },
+    {
+      "case_id": "cli_format_help_boxed",
+      "name": "Boxed Multi-Column ANSI Help",
+      "short_label": "Boxed Multi-Column Help",
+      "category": "Docs",
+      "description": "Render Unicode boxed multi-column `--help` panels via `HelpFormatter` and `Colors.box()`.",
+      "max_median_us": 500.0
+    }
+  ],
+  "footprints": [
+    {
+      "struct_name": "AgentMessage",
+      "module_name": "clio.agent",
+      "role": "Immutable captured diagnostic or stdout/stderr message",
+      "size_bytes": 48,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "AgentErrorSpec",
+      "module_name": "clio.agent",
+      "role": "Structured error payload for `--json` and agent execution modes",
+      "size_bytes": 64,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "AgentResult",
+      "module_name": "clio.agent",
+      "role": "Binary-first structured `--json` and `--dry-run` execution envelope",
+      "size_bytes": 88,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "Arg",
+      "module_name": "clio.arg",
+      "role": "Declarative Annotated[T, Arg(...)] CLI flag, parser, and env metadata",
+      "size_bytes": 112,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "ParameterSpec",
+      "module_name": "clio.arg",
+      "role": "Introspected parameter type, default, Arg metadata, and coercion",
+      "size_bytes": 88,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "DataclassTree",
+      "module_name": "clio.docstr",
+      "role": "Disambiguated recursive `@dataclass` blueprint with prefix/optional metadata",
+      "size_bytes": 96,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "CompiledSpecs",
+      "module_name": "clio.docstr",
+      "role": "Unified compiled parameter specs and unpacked `@dataclass` trees",
+      "size_bytes": 104,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "DocstringSpec",
+      "module_name": "clio.docstr",
+      "role": "Parsed docstring summary, body, and parameter map",
+      "size_bytes": 64,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "OptionBinding",
+      "module_name": "clio.parser",
+      "role": "Flag-to-ParameterSpec binding entry in ScanPlan",
+      "size_bytes": 48,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "ScanPlan",
+      "module_name": "clio.parser",
+      "role": "Pre-compiled O(1) strict CLI token scanner",
+      "size_bytes": 72,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "ScanResult",
+      "module_name": "clio.parser",
+      "role": "Immutable scanned parameter dictionary and mode flags",
+      "size_bytes": 80,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "HelpFormatter",
+      "module_name": "clio.help",
+      "role": "Zero-dependency ANSI usage and multi-section help renderer",
+      "size_bytes": 96,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "DataclassBinding",
+      "module_name": "clio.plan",
+      "role": "Pre-computed recursive @dataclass field binding for CLI hydration",
+      "size_bytes": 96,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "CallPlan",
+      "module_name": "clio.plan",
+      "role": "Pre-compiled sync/async dispatch plan replacing inspect.signature()",
+      "size_bytes": 120,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "CommandSpec",
+      "module_name": "clio.plan",
+      "role": "Cached command specification (name, help, ScanPlan, CallPlan)",
+      "size_bytes": 88,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "PackageMeta",
+      "module_name": "clio.cli",
+      "role": "Extracted PEP 621 package metadata from importlib.metadata",
+      "size_bytes": 104,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "CliConfig",
+      "module_name": "clio.cli",
+      "role": "Immutable root CLI configuration and behavior flags",
+      "size_bytes": 96,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "SpinnerConfig",
+      "module_name": "clio.spinner",
+      "role": "Visual glyph frames, timing interval, and Style for Spinner",
+      "size_bytes": 72,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "TargetSpec",
+      "module_name": "clio.runner",
+      "role": "Parsed zero-edit file/module target specifier",
+      "size_bytes": 56,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "BoxStyle",
+      "module_name": "clio.color",
+      "role": "Border glyph specification for boxed help and terminal panels",
+      "size_bytes": 80,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "Style",
+      "module_name": "clio.color",
+      "role": "Composable ANSI SGR style sequence with pre-compiled prefix",
+      "size_bytes": 120,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    }
+  ]
+}

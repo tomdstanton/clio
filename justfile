@@ -32,7 +32,7 @@ docs-serve:
 
 # Run pytest test suite
 test *ARGS:
-    .venv/bin/python -m pytest {{ARGS}}
+    .venv/bin/pytest {{ARGS}}
 
 # Run pytest-benchmark regression gate (`--save` refreshes baseline, `--update` refreshes `docs/assets/benchmarks/`)
 bench *ARGS:

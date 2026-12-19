@@ -159,6 +159,7 @@ def test_single_command_hybrid_routing_and_empty_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(Colors, "ENABLED", False)
+    monkeypatch.setenv("COLUMNS", "100")
 
     class SingleEcho(Command):
         """Standalone echo utility."""
@@ -233,6 +234,7 @@ def test_tty_guards_declarative_and_dynamic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(Colors, "ENABLED", False)
+    monkeypatch.setenv("COLUMNS", "100")
 
     class FakeTTY(io.StringIO):
         def isatty(self) -> bool:
@@ -303,13 +305,14 @@ def test_tty_guards_declarative_and_dynamic(
     # Stdin TTY guard blocks default "-" (exit 2 + usage)
     with pytest.raises(SystemExit) as in_exc:
         cli.run(["pipe", "-o", "out.bacz"])
-    assert in_exc.value.code == 2 and "cannot read piped input" in capsys.readouterr().err
+    in_err = " ".join(capsys.readouterr().err.replace("│", " ").split())
+    assert in_exc.value.code == 2 and "cannot read piped input" in in_err
 
     # Stdout TTY guard blocks default "-" and "/dev/stdout"
     for out_argv in (["pipe", "a.bacz"], ["pipe", "a.bacz", "-o", "/dev/stdout"]):
         with pytest.raises(SystemExit) as out_exc:
             cli.run(out_argv)
-        err_txt = capsys.readouterr().err
+        err_txt = " ".join(capsys.readouterr().err.replace("│", " ").split())
         assert out_exc.value.code == 2 and "refusing to write binary output" in err_txt and "-o <OUTPUT>" in err_txt
 
     # Under --json: stdin guard emits JSON ParseError; stdout guard is skipped because stdout is captured
@@ -326,7 +329,8 @@ def test_tty_guards_declarative_and_dynamic(
     # Dynamic self.guard_tty & ScanPlan.guard_tty inside sync and async commands
     with pytest.raises(SystemExit) as dyn_exc:
         asyncio.run(cli.run_async(["tsv", "--compress"]))
-    assert dyn_exc.value.code == 2 and "refusing to write binary output" in capsys.readouterr().err
+    dyn_out_err = " ".join(capsys.readouterr().err.replace("│", " ").split())
+    assert dyn_exc.value.code == 2 and "refusing to write binary output" in dyn_out_err
     assert asyncio.run(cli.run_async(["tsv", "--compress", "--json"])).ok is True
 
     monkeypatch.setattr(sys, "stdin", FakeTTY())

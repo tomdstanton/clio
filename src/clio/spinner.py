@@ -9,9 +9,9 @@ import time
 import types
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, ClassVar, Self, TextIO, cast
+from typing import IO, Any, ClassVar, Self, cast
 
-from clio.agent import AgentMessage, AgentResult
+from clio.agent import AgentMessage, AgentResult, StreamIO
 from clio.color import Colors, Style
 
 
@@ -71,7 +71,7 @@ class Spinner:
         message: str,
         *,
         config: SpinnerConfig = SpinnerConfig.DEFAULT,
-        stream: TextIO | None = None,
+        stream: IO[Any] | None = None,
         agent_mode: bool | None = None,
         show_elapsed: bool = True,
     ) -> None:
@@ -80,7 +80,7 @@ class Spinner:
         Args:
             message (str): Initial status message displayed alongside the spinner.
             config (SpinnerConfig): Visual frames, timing, and styling specification.
-            stream (TextIO | None): Target output stream (defaults to `sys.stderr`).
+            stream (IO[Any] | None): Target output stream (defaults to `sys.stderr`).
             agent_mode (bool | None): Override `CLIO_AGENT=1` detection when provided.
             show_elapsed (bool): Whether to append elapsed seconds on completion.
         """
@@ -96,10 +96,10 @@ class Spinner:
         self._interactive: bool = False
         self._explicit_outcome: tuple[bool, str] | None = None
 
-    def _resolve_stream(self) -> TextIO:
+    def _resolve_stream(self) -> IO[Any]:
         return sys.stderr if self._stream is None else self._stream
 
-    def _is_interactive_tty(self, stream: TextIO) -> bool:
+    def _is_interactive_tty(self, stream: IO[Any]) -> bool:
         if AgentResult._ACTIVE_MESSAGE_SINK.get() is not None:
             return False
         is_agent = AgentResult.detect_agent_mode() if self._agent_mode is None else self._agent_mode
@@ -138,7 +138,7 @@ class Spinner:
             final_msg = self._message if message is None else message
             self._explicit_outcome = (False, final_msg)
 
-    def _render_loop(self, stream: TextIO) -> None:
+    def _render_loop(self, stream: IO[Any]) -> None:
         frames = self._config.frames or ("-",)
         frame_count = len(frames)
         interval = self._config.interval
@@ -150,8 +150,7 @@ class Spinner:
             with self._lock:
                 msg = self._message
                 try:
-                    stream.write(f"\r\033[2K{glyph} {msg}")
-                    stream.flush()
+                    StreamIO.write(f"\r\033[2K{glyph} {msg}", stream, end=b"")
                 except OSError:
                     break
             idx += 1
@@ -174,8 +173,7 @@ class Spinner:
 
         if self._interactive:
             with self._lock:
-                stream.write("\033[?25l")
-                stream.flush()
+                StreamIO.write(b"\033[?25l", stream, end=b"")
             self._thread = threading.Thread(
                 target=self._render_loop,
                 args=(stream,),
@@ -203,8 +201,7 @@ class Spinner:
             if self._interactive:
                 with self._lock:
                     try:
-                        stream.write("\r\033[2K\033[?25h")
-                        stream.flush()
+                        StreamIO.write(b"\r\033[2K\033[?25h", stream, end=b"")
                     except OSError:
                         pass
 
@@ -226,8 +223,7 @@ class Spinner:
         symbol = Colors.success(self._config.success_symbol) if ok else Colors.error(self._config.error_symbol)
         styled_elapsed = Colors.muted(elapsed_suffix) if elapsed_suffix else ""
         try:
-            stream.write(f"{symbol} {final_msg}{styled_elapsed}\n")
-            stream.flush()
+            StreamIO.write(f"{symbol} {final_msg}{styled_elapsed}", stream)
         except OSError:
             pass
 

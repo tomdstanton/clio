@@ -4,7 +4,6 @@ import dataclasses
 import importlib
 import importlib.util
 import inspect
-import json
 import os
 import sys
 import types
@@ -13,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Never, Self, final
 
-from clio.agent import AgentErrorSpec, AgentResult
+from clio.agent import AgentErrorSpec, AgentResult, StreamIO
 from clio.arg import Arg, ParameterSpec
 from clio.cli import Cli, PackageMeta
 from clio.color import Colors
@@ -527,13 +526,14 @@ class Runner:
                     suggestions=suggestions,
                 ),
             )
-            print(payload.to_json())
+            StreamIO.write_json(payload)
             sys.exit(err.exit_code)
 
         if AgentResult.detect_agent_mode():
-            sys.stderr.write(f"{usage}\nclio: error: {err}\n")
+            agent_msg = f"{usage}\nclio: error: {err}"
             if suggestions:
-                sys.stderr.write(f"did you mean: {', '.join(suggestions)}\n")
+                agent_msg += f"\ndid you mean: {', '.join(suggestions)}"
+            StreamIO.write_err(agent_msg)
             sys.exit(err.exit_code)
 
         styled_usage = formatter.format_usage(
@@ -545,13 +545,14 @@ class Runner:
         hint_text = Colors.muted("Try 'clio --help' for help.")
         if formatter.should_box(agent_mode=False):
             panel = formatter.format_error_box(str(err), suggestions=suggestions)
-            sys.stderr.write(f"{styled_usage}\n{hint_text}\n\n{panel}\n")
+            StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{panel}")
             sys.exit(err.exit_code)
 
-        sys.stderr.write(f"{styled_usage}\n{hint_text}\n\n{Colors.style('Error:', fg=Colors.RED, bold=True)} {err}\n")
+        err_msg = f"{styled_usage}\n{hint_text}\n\n{Colors.style('Error:', fg=Colors.RED, bold=True)} {err}"
         if suggestions:
             styled = ", ".join(Colors.style(s, fg=Colors.CYAN, bold=True) for s in suggestions)
-            sys.stderr.write(f"Did you mean: {styled}?\n")
+            err_msg += f"\nDid you mean: {styled}?"
+        StreamIO.write_err(err_msg)
         sys.exit(err.exit_code)
 
     @classmethod
@@ -559,18 +560,18 @@ class Runner:
         r"""Entrypoint for `python -m clio`, `uv run -m clio`, and the `clio` console script."""
         tokens = list(sys.argv[1:] if argv is None else argv)
         if not tokens:
-            print(cls.format_help(), end="")
+            StreamIO.write(cls.format_help(), end=b"")
             return None
 
         first = tokens[0]
         if first in ("-h", "--help"):
-            print(cls.format_help(), end="")
+            StreamIO.write(cls.format_help(), end=b"")
             sys.exit(0)
 
         if first in ("-v", "--version"):
             pkg_meta = PackageMeta.resolve("pyclio") or PackageMeta.resolve("clio")
             ver = (pkg_meta.version if pkg_meta is not None else "") or "0.0.0"
-            print(f"clio {ver}")
+            StreamIO.write(f"clio {ver}")
             sys.exit(0)
 
         if first.startswith("-"):
@@ -594,9 +595,12 @@ class Runner:
 
         result = cli.run(target_args)
         if result is not None and not isinstance(result, AgentResult):
-            serialized = AgentResult.serialize(result)
-            if isinstance(serialized, (dict, list)):
-                print(json.dumps(serialized, indent=2))
+            if isinstance(result, (dict, list)):
+                StreamIO.write_json(result)
             else:
-                print(serialized)
+                serialized = AgentResult.serialize(result)
+                if isinstance(serialized, (dict, list)):
+                    StreamIO.write_json(serialized)
+                else:
+                    StreamIO.write(str(serialized))
         return None

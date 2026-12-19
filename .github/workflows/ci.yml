@@ -85,4 +85,36 @@ jobs:
       - name: Run pytest suite with coverage
         run: |
           uv run --no-sync pytest \
-            -o addopts="-ra --tb=short --cov=src --cov-report=term-missing --cov-branch --cov-fail-under=85 --cov-report=xml --junitxml=pytest-report.xml"
+            -o addopts="-ra --tb=short --cov=src --cov-report=term-missing --cov-branch --cov-fail-under=85 --cov-report=xml --junitxml=pytest-report.xml --benchmark-disable"
+
+  benchmark:
+    name: Benchmark Regression Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          python-version: "3.14"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Python 3.14 & test dependencies
+        run: uv sync --frozen --python 3.14 --group test
+
+      - name: Record base branch benchmark baseline
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+          git worktree add --detach /tmp/clio-base "${{ github.event.pull_request.base.sha }}"
+          if grep -q "pytest-benchmark" /tmp/clio-base/pyproject.toml 2>/dev/null; then
+            PYTHONPATH=/tmp/clio-base/src uv run --no-sync python /tmp/clio-base/benchmarks/bench_clio.py --save --storage .benchmarks
+          fi
+          git worktree remove --force /tmp/clio-base
+
+      - name: Run pytest-benchmark regression gate
+        run: uv run --no-sync python benchmarks/bench_clio.py --fail-pct 20 --storage .benchmarks

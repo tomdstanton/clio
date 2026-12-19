@@ -22,7 +22,7 @@ icon: lucide/terminal
 - **Class-Native & Functional Dispatch**: Supports `Command` / `CommandGroup` subclasses (including `@dataclass` `Command` subclasses with parameterized `__call__`), `@dataclass`es with parameterized `__call__(self, ...)`, static namespace classes (`CommandGroup.from_namespace`), unbound instance methods (`:Cls.method` via `BoundMethodCommand` / `Command.from_method`), plain sync/`async def` functions, and embedded `App.CLI` discovery.
 - **Pay-Only-When-Used `async` Execution & `@Spinner`**: Synchronous commands execute with zero event-loop overhead; `async def` commands run lazily via `Cli.run()` or natively on an active loop via `await Cli.run_async()`. Thread-backed [`Spinner`][clio.spinner.Spinner] works as `with`, `async with`, or directly as a `@Spinner("...")` sync/async decorator with `CLIO_AGENT=1` and `--json` awareness.
 - **Zero-Edit Target Runner (`python -m clio` / `clio`)**: Wrap any Python function, `@dataclass`, static namespace class, `:Cls.method`, or whole module (`uv run clio path/to/script.py[:Cls.method] --dry-run --json`) without editing source files.
-- **Agent-Native Schema, Markdown & Skill Support**: Export JSON Schemas ([`to_json_schema()`][clio.cli.Cli.to_json_schema]), GitHub-Flavored Markdown docs ([`to_markdown()`][clio.cli.Cli.to_markdown]), Agent [`SKILL.md`][clio.cli.Cli.to_skill_md] files, and `--json` / `--dry-run` envelopes ([`AgentResult`][clio.agent.AgentResult] with protocol-based `.to_dict()`, `numbers.Integral`/`Real`, `bytes`/`memoryview`, and `.tolist()` serialization).
+- **Agent-Native Schema, Markdown & Skill Support**: Export JSON Schemas ([`to_json_schema()`][clio.cli.Cli.to_json_schema]), GitHub-Flavored Markdown docs ([`to_markdown()`][clio.cli.Cli.to_markdown]), Agent [`SKILL.md`][clio.cli.Cli.to_skill_md] files, and binary-first UTF-8 `--json` / `--dry-run` envelopes ([`AgentResult`][clio.agent.AgentResult] and [`StreamIO`][clio.agent.StreamIO] with compact UTF-8 JSON bytes, binary-backed output capture, and protocol-based `.to_dict()`, `numbers.Integral`/`Real`, `bytes`/`memoryview`, and `.tolist()` serialization).
 
 ---
 
@@ -121,3 +121,4 @@ uv run clio path/to/script.py --help
 - [**Architecture**](architecture.md) — Class-encapsulated Python 3.14 DAG, zero-byte `__init__.py`, and structural invariants.
 - [**Performance Benchmarks**](benchmarks.md) — Micro-benchmark latency tables, charts, and frozen slotted dataclass memory footprints.
 - [**Python API**](reference/clio/index.md) — Complete `mkdocstrings[python]` API reference for all `clio` submodules.
+- [**Roadmap**](roadmap.md) — Planned capabilities guided by user demand.

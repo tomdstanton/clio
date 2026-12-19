@@ -33,6 +33,7 @@ docs = [
 ]
 test = [
     "pytest>=8.0.0",
+    "pytest-benchmark>=5.1.0",
     "pytest-testmon>=2.1.0",
     "pytest-xdist",
     "pytest-cov>=7.1.0",
@@ -129,11 +130,8 @@ possibly-unresolved-reference = "warn"
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
-norecursedirs = [".venv", "dist", "build", ".agy", ".git", ".ruff_cache"]
-addopts = "-q --tb=short --show-capture=no --cov=src --cov-report=term-missing --cov-branch --cov-fail-under=85 -n auto --dist loadfile"
-markers = [
-    "max_span_ms(span_name, max_duration_ms): Assert span duration budget.",
-]
+norecursedirs = [".venv", ".benchmarks", "dist", "build", ".agy", ".git", ".ruff_cache"]
+addopts = "-q --tb=short --show-capture=no --cov=src --cov-report=term-missing --cov-branch --cov-fail-under=85 -n auto --dist loadfile --benchmark-disable"
 
 [tool.coverage.run]
 omit = ["src/clio/_version.py", "*/_version.py"]

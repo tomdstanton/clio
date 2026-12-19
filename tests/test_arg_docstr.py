@@ -3,6 +3,7 @@ r"""Unit tests for `clio.arg` and `clio.docstr` (`Arg`, `ParameterSpec`, PEP 649
 import enum
 import inspect
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import pytest
@@ -294,3 +295,34 @@ def test_arg_parser_and_smart_dataclass_flattening() -> None:
     app = Cli(prog="custom", command=run_custom)
     assert app.run(["3:4", "5"]) == (PairPoint(3, 4), 5, 0.25)
     assert app.run(["1:2", "9", "--lr", "0.5"]) == (PairPoint(1, 2), 9, 0.5)
+
+
+def test_block_tty_arg_merge_schema_and_optional_dash_positionals() -> None:
+    assert Arg(block_tty="stdin").merge(Arg(short="-i")).block_tty == "stdin"
+    assert Arg(block_tty="stdin").merge(Arg(block_tty="stdout")).block_tty == "stdout"
+    dash = Path("-")
+
+    def compact(
+        inp: Annotated[Path, Arg(positional=True, block_tty="stdin")] = dash,
+    ) -> Path:
+        return inp
+
+    def search(
+        database: Path,
+        inputs: Annotated[tuple[Path, ...] | list[Path], Arg(positional=True, block_tty="stdin")] = (dash,),
+    ) -> tuple[Path, tuple[Path, ...] | list[Path]]:
+        return (database, inputs)
+
+    compact_cli = Cli(prog="pipe", commands=[compact, search])
+    search_schema = compact_cli.to_json_schema()["commands"]["search"]["properties"]["inputs"]
+    assert search_schema["type"] == "array" and search_schema["x-clio-block-tty"] == "stdin"
+
+    assert compact_cli.run(["compact"]) == Path("-")
+    assert compact_cli.run(["compact", "-"]) == Path("-")
+    assert compact_cli.run(["compact", "in.bacz"]) == Path("in.bacz")
+    assert compact_cli.run(["search", "db.bacz"]) == (Path("db.bacz"), (Path("-"),))
+    assert compact_cli.run(["search", "db.bacz", "-"]) == (Path("db.bacz"), (Path("-"),))
+    assert compact_cli.run(["search", "db.bacz", "a.bacz", "b.bacz"]) == (
+        Path("db.bacz"),
+        (Path("a.bacz"), Path("b.bacz")),
+    )

@@ -2,11 +2,12 @@ r"""Native $O(1)$ CLI token scanner (`ScanPlan`), `ScanResult`, `OptionBinding`,
 
 import os
 import types
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import get_close_matches
-from typing import Any, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
+from clio.agent import PipeStreamName, StreamIO
 from clio.arg import ParameterSpec
 
 type EagerAction = Literal["help", "version", "schema", "help_md", "skill"]
@@ -100,10 +101,14 @@ class ScanPlan:
         known_flags (tuple[str, ...]): All registered user option flags for fuzzy error suggestions.
     """
 
+    _STDIN_SENTINELS: ClassVar[frozenset[str]] = frozenset({"-", "stdin", "/dev/stdin"})
+    _STDOUT_SENTINELS: ClassVar[frozenset[str]] = frozenset({"-", "stdout", "/dev/stdout"})
+
     positionals: tuple[ParameterSpec, ...]
     options: tuple[ParameterSpec, ...]
     flag_map: Mapping[str, OptionBinding]
     known_flags: tuple[str, ...]
+    tty_guards: tuple[ParameterSpec, ...] = ()
 
     @staticmethod
     def is_negative_number(token: str) -> bool:
@@ -171,7 +176,98 @@ class ScanPlan:
             options=tuple(options),
             flag_map=types.MappingProxyType(flag_dict),
             known_flags=tuple(flag_dict.keys()),
+            tty_guards=tuple(s for s in specs if s.arg_meta is not None and s.arg_meta.block_tty is not None),
         )
+
+    @classmethod
+    def _find_stream_sentinel(cls, value: Any, sentinels: frozenset[str]) -> str | None:
+        if value is None or isinstance(value, (bool, int, float, bytes, bytearray, memoryview, Mapping)):
+            return None
+        if isinstance(value, str):
+            return value if value in sentinels else None
+        if isinstance(value, os.PathLike):
+            raw = os.fspath(value)
+            path_str = raw if isinstance(raw, str) else raw.decode("utf-8", "replace")
+            return path_str if path_str in sentinels else None
+        if isinstance(value, Iterable):
+            for item in value:
+                if (matched := cls._find_stream_sentinel(item, sentinels)) is not None:
+                    return matched
+        return None
+
+    @classmethod
+    def guard_tty(
+        cls,
+        kind: PipeStreamName,
+        value: Any = "-",
+        *,
+        label: str | None = None,
+        message: str | None = None,
+        hint_flag: str | None = None,
+        metavar: str = "PATH",
+        prog: str = "",
+        usage: str = "",
+    ) -> None:
+        r"""Raise `ParseError` (exit code 2) if `value` targets a standard stream attached to an interactive TTY.
+
+        Args:
+            kind (PipeStreamName): Standard stream direction to guard (`"stdin"` or `"stdout"`).
+            value (Any): Scalar path/string or iterable of paths/strings to inspect for stream sentinels.
+            label (str | None): Optional CLI argument/flag label prefixed onto default error messages.
+            message (str | None): Optional custom error message overriding the default guidance.
+            hint_flag (str | None): Optional option flag (e.g. `"-o"`) rendered in stdout guidance.
+            metavar (str): Metavar placeholder rendered in stdout guidance.
+            prog (str): Command path attached to the raised `ParseError`.
+            usage (str): Compact usage synopsis attached to the raised `ParseError`.
+        """
+        sentinels = cls._STDIN_SENTINELS if kind == "stdin" else cls._STDOUT_SENTINELS
+        matched = cls._find_stream_sentinel(value, sentinels)
+        if matched is None or not StreamIO.is_tty(kind):
+            return
+        if message is None:
+            prefix = f"argument {label}: " if label else ""
+            if kind == "stdin":
+                message = (
+                    f"{prefix}cannot read piped input ({matched!r}) from an interactive terminal; "
+                    "pipe data to stdin or pass an explicit path"
+                )
+            else:
+                hint = (
+                    f"pass {hint_flag} <{metavar}> or pipe/redirect stdout"
+                    if hint_flag
+                    else f"pass an explicit {metavar} path or pipe/redirect stdout"
+                )
+                message = f"{prefix}refusing to write binary output ({matched!r}) to an interactive terminal; {hint}"
+        raise ParseError(message, usage=usage, command_path=prog)
+
+    def enforce_tty_guards(
+        self,
+        values: Mapping[str, Any],
+        *,
+        inactive: frozenset[str] = frozenset(),
+        prog: str = "",
+        usage: str = "",
+        json_capture: bool = False,
+    ) -> None:
+        r"""Validate all declarative `Arg(block_tty=...)` guards against bound parameter values."""
+        for spec in self.tty_guards:
+            if spec.name in inactive or spec.name not in values:
+                continue
+            meta = spec.arg_meta
+            assert meta is not None and meta.block_tty is not None
+            if json_capture and meta.block_tty == "stdout":
+                continue
+            label = spec.name if spec.is_positional else "/".join(spec.option_flags)
+            hint_flag = None if spec.is_positional else spec.option_flags[0]
+            self.guard_tty(
+                meta.block_tty,
+                values[spec.name],
+                label=label,
+                hint_flag=hint_flag,
+                metavar=spec.metavar_label,
+                prog=prog,
+                usage=usage,
+            )
 
     def _builtin_flag_pool(
         self,

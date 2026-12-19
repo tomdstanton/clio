@@ -34,9 +34,9 @@ docs-serve:
 test *ARGS:
     .venv/bin/python -m pytest {{ARGS}}
 
-# Run standalone lifecycle micro-benchmarks (pass `--update` to refresh `docs/benchmarks.md`)
+# Run pytest-benchmark regression gate (`--save` refreshes baseline, `--update` refreshes `docs/benchmarks.md`)
 bench *ARGS:
     .venv/bin/python benchmarks/bench_clio.py {{ARGS}}
 
 # Full local CI verification gate
-ci: lint arch docs-check test
+ci: lint arch docs-check test bench

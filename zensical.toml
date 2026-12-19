@@ -1,7 +1,7 @@
 [project]
 site_url = "https://tomdstanton.github.io/clio/"
 site_name = "clio"
-site_description = "Lightweight, zero-dependency, agent-native CLI framework for Python 3.14+."
+site_description = "Fast, lightweight, agent-native CLI framework for modern Python"
 site_author = "Tom Stanton"
 copyright = "Copyright &copy; 2026 Tom Stanton — clio"
 
@@ -21,6 +21,7 @@ nav = [
     "conduct.md",
     "contributing.md",
     "releases.md",
+    "roadmap.md",
   ] },
 ]
 
@@ -149,6 +150,7 @@ full_output = "llms-full.txt"
   { "conduct.md" = "Contributor Covenant Code of Conduct" },
   { "contributing.md" = "Local development setup, testing, and pull request guidelines" },
   { "releases.md" = "Version history and changelog" },
+  { "roadmap.md" = "User-driven feature roadmap and planned integrations" },
 ]
 
 [project.plugins.api-autonav]

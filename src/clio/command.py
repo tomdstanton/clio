@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, ClassVar, Self, override
 
+from clio.agent import PipeStreamName
 from clio.arg import ParameterSpec
 from clio.color import Colors
 from clio.docstr import DocstringParser
@@ -370,6 +371,46 @@ class BaseCommand(ABC):
         r"""Return missing conditional required flag labels for any active optional `@dataclass` bindings."""
         return type(self).get_spec().call_plan.missing_required_flags(values, provided)
 
+    def _inactive_cli_names(
+        self,
+        values: Mapping[str, Any],
+        provided: frozenset[str] | None = None,
+    ) -> frozenset[str]:
+        r"""Return CLI parameter names owned by unactivated `optional_none` `@dataclass` subtrees."""
+        return type(self).get_spec().call_plan.inactive_cli_names(values, provided)
+
+    def enforce_tty_guards(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+        prog: str = "",
+        usage: str = "",
+        json_capture: bool = False,
+    ) -> None:
+        r"""Validate all declarative `Arg(block_tty=...)` guards for active parameters on this command."""
+        scan_plan = self.get_scan_plan()
+        if not scan_plan.tty_guards:
+            return
+        scan_plan.enforce_tty_guards(
+            values,
+            inactive=self._inactive_cli_names(values, provided),
+            prog=prog,
+            usage=usage,
+            json_capture=json_capture,
+        )
+
+    def guard_tty(
+        self,
+        kind: PipeStreamName,
+        value: Any = "-",
+        *,
+        label: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        r"""Programmatically guard a runtime-conditional pipe stream against an interactive TTY."""
+        ScanPlan.guard_tty(kind, value, label=label, message=message)
+
     def resolve_arguments(
         self,
         values: Mapping[str, Any],
@@ -696,6 +737,17 @@ class DataclassCommand(Command):
         return missing
 
     @override
+    def _inactive_cli_names(
+        self,
+        values: Mapping[str, Any],
+        provided: frozenset[str] | None = None,
+    ) -> frozenset[str]:
+        inactive = self._dc_binding.inactive_cli_names(provided, values)
+        if self._call_plan is not None:
+            inactive.update(self._call_plan.inactive_cli_names(values, provided))
+        return frozenset(inactive)
+
+    @override
     def resolve_arguments(
         self,
         values: Mapping[str, Any],
@@ -793,6 +845,14 @@ class FunctionCommand(Command):
         return self._call_plan.missing_required_flags(values, provided)
 
     @override
+    def _inactive_cli_names(
+        self,
+        values: Mapping[str, Any],
+        provided: frozenset[str] | None = None,
+    ) -> frozenset[str]:
+        return self._call_plan.inactive_cli_names(values, provided)
+
+    @override
     def resolve_arguments(
         self,
         values: Mapping[str, Any],
@@ -887,6 +947,20 @@ class BoundMethodCommand(Command):
             missing.extend(self._init_plan.missing_required_flags(values, provided))
         missing.extend(self._method_plan.missing_required_flags(values, provided))
         return missing
+
+    @override
+    def _inactive_cli_names(
+        self,
+        values: Mapping[str, Any],
+        provided: frozenset[str] | None = None,
+    ) -> frozenset[str]:
+        inactive: set[str] = set()
+        if self._dc_binding is not None:
+            inactive.update(self._dc_binding.inactive_cli_names(provided, values))
+        elif self._init_plan is not None:
+            inactive.update(self._init_plan.inactive_cli_names(values, provided))
+        inactive.update(self._method_plan.inactive_cli_names(values, provided))
+        return frozenset(inactive)
 
     @override
     def resolve_arguments(

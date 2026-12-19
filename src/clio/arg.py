@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from inspect import Parameter, _ParameterKind
 from typing import Annotated, Any, Literal, Self, TypeAliasType, Union, get_args, get_origin
 
-from clio.agent import AgentResult
+from clio.agent import AgentResult, PipeStreamName
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +36,8 @@ class Arg:
             (also bypasses automatic `@dataclass` parameter field-flattening).
         prefix (str | bool | None): Namespace prefix applied when unpacking a `@dataclass` parameter or nested
             `@dataclass` field (`True` uses the parameter/field name, a non-empty `str` uses that custom prefix).
+        block_tty (PipeStreamName | None): Refuse standard-stream sentinels (`"-"`, `"stdin"`/`"/dev/stdin"`,
+            or `"stdout"`/`"/dev/stdout"`) with a `ParseError` when the corresponding stream is an interactive TTY.
     """
 
     short: str | Sequence[str] = ()
@@ -47,6 +49,7 @@ class Arg:
     group: str | None = None
     parser: Callable[[str], Any] | None = None
     prefix: str | bool | None = None
+    block_tty: PipeStreamName | None = None
 
     @staticmethod
     def resolve_prefix(prefix: str | bool | None, fallback_name: str) -> str | None:
@@ -86,6 +89,7 @@ class Arg:
             group=other.group if other.group is not None else self.group,
             parser=other.parser if other.parser is not None else self.parser,
             prefix=other.prefix if other.prefix is not None else self.prefix,
+            block_tty=other.block_tty if other.block_tty is not None else self.block_tty,
         )
 
 
@@ -227,6 +231,9 @@ class ParameterSpec:
                 if len(non_none) < len(union_args):
                     has_none = True
                 if len(non_none) == 1:
+                    current = non_none[0]
+                    continue
+                if non_none and all(cls._is_variadic_type(b) for b in non_none):
                     current = non_none[0]
                     continue
                 if union_args:
@@ -469,10 +476,9 @@ class ParameterSpec:
 
         return None
 
-    @property
-    def is_variadic_collection(self) -> bool:
-        r"""Whether the parameter accepts a variable-length sequence of CLI tokens."""
-        ann = self.annotation
+    @staticmethod
+    def _is_variadic_type(ann: Any) -> bool:
+        r"""Return `True` when `ann` is a variable-length collection annotation."""
         origin = get_origin(ann)
         if origin in (list, set, frozenset, Sequence, Iterable, AbstractSet) or ann in (list, set, frozenset):
             return True
@@ -482,6 +488,11 @@ class ParameterSpec:
             args = get_args(ann)
             return not args or (len(args) == 2 and args[1] is Ellipsis)
         return False
+
+    @property
+    def is_variadic_collection(self) -> bool:
+        r"""Whether the parameter accepts a variable-length sequence of CLI tokens."""
+        return self._is_variadic_type(self.annotation)
 
     @property
     def fixed_tuple_types(self) -> tuple[Any, ...] | None:
@@ -673,6 +684,9 @@ class ParameterSpec:
 
         if meta is not None and meta.env:
             schema["x-clio-env"] = meta.env
+
+        if meta is not None and meta.block_tty is not None:
+            schema["x-clio-block-tty"] = meta.block_tty
 
         return schema
 

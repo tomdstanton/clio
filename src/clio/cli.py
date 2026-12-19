@@ -3,15 +3,14 @@ r"""Root CLI application router (`Cli`), immutable configuration (`CliConfig`), 
 import asyncio
 import importlib.metadata
 import inspect
-import json
 import os
 import sys
 import types
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import IO, Any, ClassVar, Self, TextIO
+from typing import IO, Any, ClassVar, Self
 
-from clio.agent import AgentErrorSpec, AgentMessage, AgentResult, _OutputCaptureContext
+from clio.agent import AgentErrorSpec, AgentMessage, AgentResult, StreamIO, _OutputCaptureContext
 from clio.color import BoxStyle, Colors
 from clio.command import BaseCommand, Command, CommandTarget, _LazyCommandEntry
 from clio.docstr import DocstringParser
@@ -168,7 +167,7 @@ class PackageMeta:
         else:
             meta = resolved
         if AgentResult._ACTIVE_MESSAGE_SINK.get() is None:
-            print(meta.format_display())
+            StreamIO.write(meta.format_display())
         return meta.to_dict()
 
 
@@ -206,6 +205,10 @@ class _PreparedExecution:
     cmd_label: str
     scan: ScanResult
     is_json: bool
+    prog_path: str
+    prog_prefix: str
+    leaf_usage: str
+    is_single_root: bool
 
 
 class Cli:
@@ -369,7 +372,7 @@ class Cli:
         message: str,
         *,
         config: SpinnerConfig = SpinnerConfig.DEFAULT,
-        stream: TextIO | None = None,
+        stream: IO[Any] | None = None,
         show_elapsed: bool = True,
     ) -> Spinner:
         r"""Create an agent-aware [`Spinner`][clio.spinner.Spinner] inheriting this CLI's `agent_mode` setting."""
@@ -515,15 +518,15 @@ class Cli:
         match action:
             case "help":
                 help_out = self.format_help() if use_root else target_cmd.format_help(prog_prefix=prog_prefix)  # type: ignore[union-attr]
-                print(help_out, end="")
+                StreamIO.write(help_out, end=b"")
             case "version":
-                print(f"{self.prog} {self.config.version}")
+                StreamIO.write(f"{self.prog} {self.config.version}")
             case "schema":
                 payload = self.to_json_schema() if use_root else target_cmd.to_json_schema()  # type: ignore[union-attr]
-                print(json.dumps(payload, indent=2))
+                StreamIO.write_json(payload)
             case "help_md":
                 md = self.to_markdown() if use_root else target_cmd.to_markdown(prog_prefix=prog_prefix)  # type: ignore[union-attr]
-                print(md)
+                StreamIO.write(md)
             case "skill":
                 skill = (
                     self.to_skill_md()
@@ -533,7 +536,7 @@ class Cli:
                         enable_agent_flags=self.config.enable_agent_flags,
                     )
                 )
-                print(skill)
+                StreamIO.write(skill)
         sys.exit(0)
 
     def _handle_parse_error(
@@ -544,12 +547,14 @@ class Cli:
         target_cmd: BaseCommand | None,
         prog_prefix: str,
         is_single_root: bool,
+        messages: Sequence[AgentMessage] = (),
     ) -> None:
         r"""Format a `ParseError` according to `--json`, `CLIO_AGENT=1`, or interactive TTY mode and exit(2)."""
         if json_requested:
             err_result = AgentResult(
                 ok=False,
                 command=err.command_path or self.prog,
+                messages=tuple(messages),
                 error=AgentErrorSpec(
                     message=Colors.strip_ansi(str(err)).strip(),
                     exit_code=err.exit_code,
@@ -557,7 +562,7 @@ class Cli:
                     suggestions=err.suggestions,
                 ),
             )
-            print(err_result.to_json())
+            StreamIO.write_json(err_result)
             sys.exit(err.exit_code)
 
         cmd_path_str = err.command_path or self.prog
@@ -567,7 +572,7 @@ class Cli:
                 display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
             usage_line = err.usage or Colors.strip_ansi(self.format_usage()).strip()
             hint_line = f"    Run '{cmd_path_str} --help' for full help."
-            print(f"{usage_line}\n{Colors.error('❌ Error:')} {display_msg}\n{hint_line}", file=sys.stderr)
+            StreamIO.write_err(f"{usage_line}\n{Colors.error('❌ Error:')} {display_msg}\n{hint_line}")
             sys.exit(err.exit_code)
 
         styled_usage = (
@@ -579,13 +584,13 @@ class Cli:
         hint_text = Colors.muted(f"Try '{cmd_path_str} --help' for help.")
         if fmt.should_box(agent_mode=False):
             error_panel = fmt.format_error_box(str(err), suggestions=err.suggestions)
-            print(f"{styled_usage}\n{hint_text}\n\n{error_panel}", file=sys.stderr)
+            StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{error_panel}")
             sys.exit(err.exit_code)
 
         display_msg = str(err)
         if err.suggestions:
             display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
-        print(f"{styled_usage}\n{hint_text}\n\n{Colors.error('❌ Error:')} {display_msg}", file=sys.stderr)
+        StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{Colors.error('❌ Error:')} {display_msg}")
         sys.exit(err.exit_code)
 
     def _check_eager_token(
@@ -636,10 +641,10 @@ class Cli:
                 messages=tuple(messages),
                 error=AgentErrorSpec(message=str(caught_exc), exit_code=exit_code),
             )
-            print(err_env.to_json())
+            StreamIO.write_json(err_env)
             sys.exit(exit_code)
         ok_env = AgentResult(ok=True, command=cmd_label, result=ret, messages=tuple(messages))
-        print(ok_env.to_json())
+        StreamIO.write_json(ok_env)
         return ok_env
 
     def _prepare_execution(self, args: Sequence[str] | None) -> _PreparedExecution | AgentResult | None:
@@ -732,7 +737,7 @@ class Cli:
 
                 if matched_entry is None:
                     if not self._entries:
-                        print(self.format_help(), end="")
+                        StreamIO.write(self.format_help(), end=b"")
                         return None
                     raise ParseError(
                         "the following arguments are required: command",
@@ -881,21 +886,45 @@ class Cli:
 
         if is_dry_run:
             resolved = current_cmd.resolve_arguments(scan.values, provided=scan.provided)
-            dry_result = AgentResult(
-                ok=True,
-                command=cmd_label,
-                dry_run=True,
-                arguments=resolved,
-            )
-            print(dry_result.to_json())
+            dry_result = AgentResult(ok=True, command=cmd_label, dry_run=True, arguments=resolved)
+            StreamIO.write_json(dry_result)
             return dry_result
+
+        try:
+            current_cmd.enforce_tty_guards(
+                scan.values, provided=scan.provided, prog=prog_path, usage=leaf_usage, json_capture=is_json
+            )
+        except ParseError as err:
+            self._handle_parse_error(
+                err,
+                json_requested=is_json,
+                target_cmd=current_cmd,
+                prog_prefix=prog_prefix,
+                is_single_root=is_single_root,
+            )
 
         assert isinstance(current_cmd, Command)
         return _PreparedExecution(
-            command=current_cmd,
-            cmd_label=cmd_label,
-            scan=scan,
-            is_json=is_json,
+            current_cmd, cmd_label, scan, is_json, prog_path, prog_prefix, leaf_usage, is_single_root
+        )
+
+    def _handle_runtime_parse_error(
+        self, err: ParseError, prepared: _PreparedExecution, messages: Sequence[AgentMessage] = ()
+    ) -> None:
+        cmd_path = err.command_path or (prepared.cmd_label if prepared.is_json else prepared.prog_path)
+        norm = ParseError(
+            str(err),
+            usage=err.usage or prepared.leaf_usage,
+            suggestions=err.suggestions,
+            command_path=cmd_path,
+        )
+        self._handle_parse_error(
+            norm,
+            json_requested=prepared.is_json,
+            target_cmd=prepared.command,
+            prog_prefix=prepared.prog_prefix,
+            is_single_root=prepared.is_single_root,
+            messages=messages,
         )
 
     def run(self, args: Sequence[str] | None = None) -> Any:
@@ -905,6 +934,7 @@ class Cli:
             return prepared
 
         if prepared.is_json:
+            caught_parse: ParseError | None = None
             caught_exc: Exception | None = None
             ret: Any = None
             with _OutputCaptureContext() as cap:
@@ -912,18 +942,21 @@ class Cli:
                     ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
                     if inspect.iscoroutine(ret):
                         ret = asyncio.run(ret)
+                except ParseError as p_err:
+                    caught_parse = p_err
                 except self.catch_exceptions as exc:
                     caught_exc = exc
+            if caught_parse is not None:
+                self._handle_runtime_parse_error(caught_parse, prepared, cap.messages)
             return self._finalize_json_run(prepared.cmd_label, ret, cap.messages, caught_exc)
 
         try:
             ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-            if inspect.iscoroutine(ret):
-                return asyncio.run(ret)
-            return ret
+            return asyncio.run(ret) if inspect.iscoroutine(ret) else ret
+        except ParseError as p_err:
+            self._handle_runtime_parse_error(p_err, prepared)
         except self.catch_exceptions as exc:
-            exit_code = getattr(exc, "exit_code", 1)
-            self.exit(str(exc), code=exit_code)
+            self.exit(str(exc), code=getattr(exc, "exit_code", 1))
 
     async def run_async(self, args: Sequence[str] | None = None) -> Any:
         r"""Parse CLI tokens and asynchronously execute the matched command on the active event loop."""
@@ -932,6 +965,7 @@ class Cli:
             return prepared
 
         if prepared.is_json:
+            caught_parse: ParseError | None = None
             caught_exc: Exception | None = None
             ret: Any = None
             with _OutputCaptureContext() as cap:
@@ -939,18 +973,21 @@ class Cli:
                     ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
                     if inspect.iscoroutine(ret):
                         ret = await ret
+                except ParseError as p_err:
+                    caught_parse = p_err
                 except self.catch_exceptions as exc:
                     caught_exc = exc
+            if caught_parse is not None:
+                self._handle_runtime_parse_error(caught_parse, prepared, cap.messages)
             return self._finalize_json_run(prepared.cmd_label, ret, cap.messages, caught_exc)
 
         try:
             ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-            if inspect.iscoroutine(ret):
-                return await ret
-            return ret
+            return await ret if inspect.iscoroutine(ret) else ret
+        except ParseError as p_err:
+            self._handle_runtime_parse_error(p_err, prepared)
         except self.catch_exceptions as exc:
-            exit_code = getattr(exc, "exit_code", 1)
-            self.exit(str(exc), code=exit_code)
+            self.exit(str(exc), code=getattr(exc, "exit_code", 1))
 
     def __enter__(self) -> Self:
         r"""Enter context manager scope returning CLI instance."""
@@ -968,22 +1005,22 @@ class Cli:
             return
         match exc_type:
             case _ if issubclass(exc_type, KeyboardInterrupt):
-                print("\n🛑 Cancelled by user.", file=sys.stderr)
+                StreamIO.write_err("\n🛑 Cancelled by user.")
                 sys.exit(1)
             case _ if issubclass(exc_type, BrokenPipeError):
                 devnull = os.open(os.devnull, os.O_WRONLY)
                 os.dup2(devnull, sys.stdout.fileno())
                 sys.exit(130)
             case _ if issubclass(exc_type, PermissionError):
-                print(f"🔒 Permission denied: {exc_val}", file=sys.stderr)
+                StreamIO.write_err(f"🔒 Permission denied: {exc_val}")
                 sys.exit(1)
             case _ if issubclass(exc_type, FileNotFoundError):
-                print(f"📄 File not found: {exc_val}", file=sys.stderr)
+                StreamIO.write_err(f"📄 File not found: {exc_val}")
                 sys.exit(1)
 
     def exit(self, msg: str, code: int = 1) -> None:
-        r"""Print error message to stderr and terminate process."""
-        print(f"❌ {msg}", file=sys.stderr)
+        r"""Write error message to stderr and terminate process."""
+        StreamIO.write_err(f"❌ {msg}")
         sys.exit(code)
 
     def __del__(self) -> None:
@@ -994,19 +1031,20 @@ class Cli:
         r"""Close any open file handles tracked by this CLI instance."""
         if not self._open_handles:
             return
-        protected = (sys.stdout, sys.stdin, sys.stderr, sys.stdout.buffer, sys.stderr.buffer)
+        std_streams = (sys.stdout, sys.stdin, sys.stderr)
+        protected = (*std_streams, *(getattr(s, "buffer", None) for s in std_streams))
         for handle in self._open_handles:
             if handle not in protected:
                 handle.close()
         self._open_handles.clear()
 
-    def msg(self, msg: str | None, **kwargs: Any) -> None:
-        r"""Print informational message to stderr if verbose mode is enabled."""
+    def msg(self, msg: str | None) -> None:
+        r"""Write UTF-8 informational message to stderr if verbose mode is enabled."""
         if self.verbose:
             if (sink := AgentResult._ACTIVE_MESSAGE_SINK.get()) is not None and msg is not None:
                 sink.append(AgentMessage(level="info", text=Colors.strip_ansi(str(msg)).strip()))
                 return
-            print(msg, file=sys.stderr, **kwargs)
+            StreamIO.write_err("" if msg is None else str(msg))
 
     def progress(self, iterable: Iterable[Any], msg: str) -> Iterable[Any]:
         r"""Wrap iterable to display live progress counter on stderr when verbose mode is active."""
@@ -1025,21 +1063,25 @@ class Cli:
             return
 
         if self.agent_mode:
-            print(f"{msg} ({total})", file=sys.stderr)
+            StreamIO.write_err(f"{msg} ({total})")
             yield from iterable
             return
 
-        stderr = sys.stderr
         for i, item in enumerate(iterable, start=1):
-            print(f"\r{msg} {i}/{total}", end="", file=stderr, flush=True)
+            StreamIO.write_err(f"\r{msg} {i}/{total}", end=b"")
             yield item
 
-        print(file=stderr)
+        StreamIO.write_err(b"")
 
     def open_file(self, file: str | os.PathLike[str], mode: str = "rb") -> IO[Any]:
-        r"""Open file path or return standard stdout stream handle with tracking."""
-        if str(file) in ("-", "stdout"):
-            return sys.stdout.buffer if "b" in mode else sys.stdout
+        r"""Open file path or return standard `stdin`/`stdout` stream handle with tracking."""
+        raw_path = os.fspath(file)
+        is_bin = "b" in mode
+        is_write = any(ch in mode for ch in ("w", "a", "x"))
+        if raw_path in ("stdout", "/dev/stdout") or (raw_path == "-" and is_write):
+            return sys.stdout.buffer if is_bin and hasattr(sys.stdout, "buffer") else sys.stdout
+        if raw_path in ("stdin", "/dev/stdin") or (raw_path == "-" and not is_write):
+            return sys.stdin.buffer if is_bin and hasattr(sys.stdin, "buffer") else sys.stdin
 
         handle = open(file, mode)
         self._open_handles.append(handle)

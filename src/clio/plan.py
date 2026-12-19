@@ -66,6 +66,19 @@ class DataclassBinding:
             return True
         return any(child.is_activated(None, values) for child in self.nested)
 
+    def inactive_cli_names(
+        self,
+        provided: frozenset[str] | None,
+        values: Mapping[str, Any],
+    ) -> set[str]:
+        r"""Return CLI parameter names belonging to unactivated `optional_none` subtrees."""
+        if self.optional_none and not self.is_activated(provided, values):
+            return set(self.consumed_cli_names())
+        inactive: set[str] = set()
+        for child in self.nested:
+            inactive.update(child.inactive_cli_names(provided, values))
+        return inactive
+
     def missing_required_flags(
         self,
         provided: frozenset[str] | None,
@@ -222,6 +235,19 @@ class CallPlan:
         if not DocstringParser.has_custom_call(cmd_cls):
             return cls(has_custom_call=False)
         return cls.compile_callable(cmd_cls.__call__, owner=cmd_cls, allow_self_dc=True)
+
+    def inactive_cli_names(
+        self,
+        values: Mapping[str, Any],
+        provided: frozenset[str] | None = None,
+    ) -> frozenset[str]:
+        r"""Return CLI parameter names belonging to unactivated `optional_none` `@dataclass` subtrees."""
+        inactive: set[str] = set()
+        if self.self_dc_binding is not None:
+            inactive.update(self.self_dc_binding.inactive_cli_names(provided, values))
+        for binding in self.dc_bindings:
+            inactive.update(binding.inactive_cli_names(provided, values))
+        return frozenset(inactive)
 
     def missing_required_flags(
         self,

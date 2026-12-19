@@ -1,7 +1,9 @@
-r"""Unit tests for `clio.agent` (`AgentResult`, `AgentMessage`, `AgentErrorSpec`) and agent CLI flags."""
+r"""Unit tests for `clio.agent` (`StreamIO`, `AgentResult`, `AgentMessage`, `AgentErrorSpec`) and agent CLI flags."""
 
 import base64
+import contextlib
 import enum
+import io
 import json
 import numbers
 import sys
@@ -11,7 +13,7 @@ from typing import Annotated, Any, Literal
 
 import pytest
 
-from clio.agent import AgentErrorSpec, AgentMessage, AgentResult
+from clio.agent import AgentErrorSpec, AgentMessage, AgentResult, StreamIO
 from clio.arg import Arg
 from clio.cli import Cli
 from clio.color import Colors
@@ -191,8 +193,8 @@ def test_opt_in_agent_flags_json_dry_run_and_introspection(
     assert "fast" in json.loads(capsys.readouterr().out)["error"]["suggestions"]
 
     for eager, expected in (
-        (["--schema"], '"prog": "builder"'),
-        (["build", "--schema"], '"title": "build"'),
+        (["--schema"], '"prog":"builder"'),
+        (["build", "--schema"], '"title":"build"'),
         (["--help-md"], "# `builder`"),
         (["build", "--help-md"], "## `builder build`"),
         (["--skill"], "name: builder"),
@@ -274,3 +276,65 @@ def test_agent_result_serialize_protocol_precedence() -> None:
     assert AgentResult.serialize(raw_bin) == base64.b64encode(raw_bin).decode("ascii")
     assert AgentResult.serialize(ArrayLike()) == [1, 2, 3]
     assert AgentResult.serialize(FallbackObj()) == "fallback-str"
+
+
+def test_binary_stream_io_and_output_capture(
+    capsysbinary: pytest.CaptureFixture[bytes],
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(TypeError):
+        StreamIO()
+
+    raw_env = AgentResult(ok=True, command="t", result={"msg": "café 🚀"}).to_json()
+    assert isinstance(raw_env, bytes) and raw_env.endswith(b"\n")
+    assert '"msg":"café 🚀"'.encode() in raw_env
+    assert b"\n  " in AgentResult(ok=True, command="t").to_json(indent=2)
+
+    mem = io.BytesIO()
+    StreamIO.write_json({"v": "αβ"}, mem)
+    assert mem.getvalue() == '{"v":"αβ"}\n'.encode()
+    assert StreamIO.encode_json({Path("a"): 1}) == b'{"a":1}\n'
+
+    raw_path = tmp_path / "raw.bin"
+    with open(raw_path, "wb", buffering=0) as raw_fh:
+        StreamIO.write(memoryview(b"abc"), raw_fh)
+    assert raw_path.read_bytes() == b"abc\n"
+
+    out_path = tmp_path / "out.json"
+    sio = io.StringIO()
+    with Cli(prog="ioapp") as app:
+        StreamIO.write_json({"path": out_path}, app.open_file(out_path, "wb"))
+        with contextlib.redirect_stdout(sio):
+            StreamIO.write_json({"ok": True})
+            app.cleanup()
+    assert sio.getvalue() == '{"ok":true}\n'
+    assert json.loads(out_path.read_bytes()) == {"path": str(out_path)}
+
+    class MixedIoCmd(Command):
+        """Emit interleaved text and binary TSV writes."""
+
+        name = "tsv"
+
+        def __call__(self, raw_bin: bool = False) -> dict[str, str]:
+            assert self.cli is not None
+            if raw_bin:
+                sys.stdout.buffer.write(b"\xff\xfe\x00\x80")
+                return {"mode": "bin"}
+            print("\x1b[32mtext-line\x1b[0m")
+            self.cli.open_file("-", "wb").write(b"\tcol2\nval1\t\n")
+            sys.stderr.buffer.write(b"bin-err\n")
+            return {"note": "café"}
+
+    cli = Cli(prog="biotool", commands=[MixedIoCmd], enable_agent_flags=True)
+    res = cli.run(["tsv", "--json"])
+    out_bytes = capsysbinary.readouterr().out
+    assert out_bytes.endswith(b"\n") and b'"note":"caf\xc3\xa9"' in out_bytes
+    assert isinstance(res, AgentResult) and res.ok is True
+    assert [(m.level, m.text) for m in res.messages] == [("stdout", "text-line\n\tcol2\nval1\t"), ("stderr", "bin-err")]
+
+    bin_res = cli.run(["tsv", "--raw-bin", "--json"])
+    bin_out = capsysbinary.readouterr().out
+    assert isinstance(bin_res, AgentResult) and bin_res.ok is True
+    assert json.loads(bin_out)["messages"] == [
+        {"level": "stdout", "text": base64.b64encode(b"\xff\xfe\x00\x80").decode("ascii")}
+    ]

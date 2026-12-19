@@ -1,6 +1,8 @@
 r"""Unit tests for `clio.cli` (`Cli`, `PackageMeta`, single/hybrid routing, error trapping, and IO tracking)."""
 
+import asyncio
 import importlib.metadata
+import io
 import json
 import sys
 from dataclasses import dataclass
@@ -9,12 +11,12 @@ from typing import Annotated, Any, Literal
 
 import pytest
 
-from clio.agent import AgentResult
+from clio.agent import AgentResult, StreamIO
 from clio.arg import Arg
 from clio.cli import Cli, PackageMeta
 from clio.color import Colors
 from clio.command import Command
-from clio.parser import CliError
+from clio.parser import CliError, ScanPlan
 
 
 class CustomDomainError(Exception):
@@ -136,6 +138,10 @@ def test_error_trapping_signals_files_and_logging(
         handle.write("data")
         assert app.open_file("-", mode="w") is sys.stdout
         assert app.open_file("stdout", mode="wb") is sys.stdout.buffer
+        assert app.open_file("-", mode="wb") is sys.stdout.buffer
+        assert app.open_file("-", mode="r") is sys.stdin
+        assert app.open_file("-", mode="rb") is sys.stdin.buffer
+        assert app.open_file("stdin", mode="rb") is sys.stdin.buffer
     assert handle.closed and out_file.read_text() == "data"
 
     cli.verbose = False
@@ -220,3 +226,114 @@ def test_single_command_hybrid_routing_and_empty_cli(
         """Custom CLI subclass docstring."""
 
     assert CustomCli(prog="custom", commands=[SimpleLeaf]).config.description == "Custom CLI subclass docstring."
+
+
+def test_tty_guards_declarative_and_dynamic(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Colors, "ENABLED", False)
+
+    class FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    dash = Path("-")
+
+    @dataclass(frozen=True, slots=True)
+    class ExportOpts:
+        archive: Annotated[Path, Arg(block_tty="stdout")] = dash
+
+    class PipeCmd(Command):
+        """Process binary stream stages."""
+
+        name = "pipe"
+
+        def __call__(
+            self,
+            inputs: Annotated[tuple[Path, ...] | list[Path], Arg(positional=True, block_tty="stdin")] = (dash,),
+            *,
+            output: Annotated[Path, Arg(short="-o", block_tty="stdout")] = dash,
+            export: ExportOpts | None = None,
+        ) -> dict[str, Any]:
+            return {"inputs": list(inputs), "output": output, "export": export}
+
+    class TsvCmd(Command):
+        """Emit text TSV or guarded compressed stream."""
+
+        name = "tsv"
+
+        async def __call__(
+            self,
+            *,
+            output: Annotated[Path, Arg(short="-o")] = dash,
+            compress: bool = False,
+            fail_stdin: bool = False,
+        ) -> str:
+            if fail_stdin:
+                print("before-fail")
+                self.guard_tty("stdin", "-", label="input")
+            if compress:
+                self.guard_tty("stdout", output, label="-o/--output")
+            return f"{output}:{compress}"
+
+    cli = Cli(prog="biotool", commands=[PipeCmd, TsvCmd], enable_agent_flags=True)
+    assert StreamIO.is_tty(FakeTTY()) is True and StreamIO.is_tty(io.StringIO()) is False
+
+    fake_out = FakeTTY()
+    monkeypatch.setattr(sys, "stdin", FakeTTY())
+    monkeypatch.setattr(sys, "stdout", fake_out)
+    assert StreamIO.is_tty("stdin") is True and StreamIO.is_tty("stdout") is True
+
+    # Eager flags and --dry-run bypass TTY guards even on live TTYs
+    for argv in (["pipe", "--help"], ["pipe", "--schema"]):
+        with pytest.raises(SystemExit) as eager_exc:
+            cli.run(argv)
+        assert eager_exc.value.code == 0
+    dry_res = cli.run(["pipe", "--dry-run", "--json"])
+    assert isinstance(dry_res, AgentResult) and dry_res.dry_run is True
+
+    # Explicit non-sentinel paths succeed even on TTYs, and inactive optional dataclass does not block
+    assert cli.run(["pipe", "a.bacz", "-o", "out.bacz"]) == {
+        "inputs": [Path("a.bacz")],
+        "output": Path("out.bacz"),
+        "export": None,
+    }
+
+    # Stdin TTY guard blocks default "-" (exit 2 + usage)
+    with pytest.raises(SystemExit) as in_exc:
+        cli.run(["pipe", "-o", "out.bacz"])
+    assert in_exc.value.code == 2 and "cannot read piped input" in capsys.readouterr().err
+
+    # Stdout TTY guard blocks default "-" and "/dev/stdout"
+    for out_argv in (["pipe", "a.bacz"], ["pipe", "a.bacz", "-o", "/dev/stdout"]):
+        with pytest.raises(SystemExit) as out_exc:
+            cli.run(out_argv)
+        err_txt = capsys.readouterr().err
+        assert out_exc.value.code == 2 and "refusing to write binary output" in err_txt and "-o <OUTPUT>" in err_txt
+
+    # Under --json: stdin guard emits JSON ParseError; stdout guard is skipped because stdout is captured
+    fake_out.seek(0)
+    fake_out.truncate(0)
+    with pytest.raises(SystemExit) as json_in_exc:
+        cli.run(["pipe", "--json"])
+    json_err = json.loads(fake_out.getvalue())
+    assert json_in_exc.value.code == 2 and json_err["ok"] is False and json_err["error"]["exit_code"] == 2
+    monkeypatch.setattr(sys, "stdin", io.StringIO("data"))
+    json_out_res = cli.run(["pipe", "a.bacz", "--json"])
+    assert isinstance(json_out_res, AgentResult) and json_out_res.ok is True
+
+    # Dynamic self.guard_tty & ScanPlan.guard_tty inside sync and async commands
+    with pytest.raises(SystemExit) as dyn_exc:
+        asyncio.run(cli.run_async(["tsv", "--compress"]))
+    assert dyn_exc.value.code == 2 and "refusing to write binary output" in capsys.readouterr().err
+    assert asyncio.run(cli.run_async(["tsv", "--compress", "--json"])).ok is True
+
+    monkeypatch.setattr(sys, "stdin", FakeTTY())
+    fake_out.seek(0)
+    fake_out.truncate(0)
+    with pytest.raises(SystemExit) as dyn_in_exc:
+        cli.run(["tsv", "--fail-stdin", "--json"])
+    dyn_err = json.loads(fake_out.getvalue())
+    assert dyn_in_exc.value.code == 2 and dyn_err["messages"] == [{"level": "stdout", "text": "before-fail"}]
+    ScanPlan.guard_tty("stdout", Path("out.bin"))

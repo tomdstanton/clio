@@ -128,6 +128,16 @@ class AgentResult:
     dry_run: bool = False
     arguments: Mapping[str, Any] | None = None
 
+    @classmethod
+    def is_capturing(cls) -> bool:
+        r"""Return `True` when `--json` output capture is active in the current context.
+
+        Returns:
+            bool: `True` if standard output and messages are currently redirected into an
+                active [`AgentResult`][clio.agent.AgentResult] capture sink.
+        """
+        return cls._ACTIVE_MESSAGE_SINK.get() is not None
+
     @staticmethod
     def detect_agent_mode(environ: Mapping[str, str] | None = None) -> bool:
         r"""Detect whether `CLIO_AGENT` environment mode is enabled.

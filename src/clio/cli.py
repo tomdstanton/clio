@@ -3,12 +3,15 @@ r"""Root CLI application router (`Cli`), immutable settings (`CliConfig`), and i
 import asyncio
 import importlib.metadata
 import inspect
+import io
+import numbers
 import os
 import sys
 import types
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import IO, Any, ClassVar, Self
+from typing import IO, Any, ClassVar, Never, Self
 
 from clio.agent import AgentErrorSpec, AgentMessage, AgentResult, StreamIO, _OutputCaptureContext
 from clio.color import BoxStyle, Colors
@@ -133,34 +136,27 @@ class PackageMeta:
             str: Formatted metadata display string.
         """
         title = f"{self.name} v{self.version}" if self.version else self.name
-        rows = [
-            (label, value)
-            for label, value in (
-                ("Summary", self.summary),
-                ("Author", self.author),
-                ("License", self.license),
-                ("Homepage", self.homepage),
-                ("Repository", self.repository),
-                ("Docs", self.documentation),
-            )
-            if value
-        ]
+        fields = (
+            ("Summary", self.summary),
+            ("Author", self.author),
+            ("License", self.license),
+            ("Homepage", self.homepage),
+            ("Repository", self.repository),
+            ("Docs", self.documentation),
+        )
+        rows = [(k, v) for k, v in fields if v]
         eff_agent = AgentResult.detect_agent_mode() if agent_mode is None else agent_mode
         if not eff_agent and HelpFormatter.DEFAULT.should_box(agent_mode=False):
-            if not rows:
-                return Colors.box(
-                    title,
-                    box_style=BoxStyle.ROUNDED,
-                    border_style=HelpFormatter.PANEL_BORDER_STYLE,
-                    title_style=HelpFormatter.PANEL_TITLE_STYLE,
-                )
-            label_w = max(len(label) for label, _ in rows)
-            lines = [
-                f"{Colors.cyan(f'{label}:', bold=True)}{' ' * (label_w - len(label) + 1)}{val}" for label, val in rows
-            ]
+            if rows:
+                label_w = max(len(label) for label, _ in rows)
+                content: str | list[str] = [
+                    f"{Colors.cyan(f'{k}:', bold=True)}{' ' * (label_w - len(k) + 1)}{v}" for k, v in rows
+                ]
+            else:
+                content = title
             return Colors.box(
-                lines,
-                title=title,
+                content,
+                title=title if rows else "",
                 box_style=BoxStyle.ROUNDED,
                 border_style=HelpFormatter.PANEL_BORDER_STYLE,
                 title_style=HelpFormatter.PANEL_TITLE_STYLE,
@@ -197,7 +193,7 @@ class PackageMeta:
             )
         else:
             meta = resolved
-        if AgentResult._ACTIVE_MESSAGE_SINK.get() is None:
+        if not AgentResult.is_capturing():
             StreamIO.write(meta.format_display())
         return meta.to_dict()
 
@@ -779,10 +775,10 @@ class Cli:
             sys.exit(err.exit_code)
 
         cmd_path_str = err.command_path or self.prog
+        display_msg = str(err)
+        if err.suggestions:
+            display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
         if self.agent_mode:
-            display_msg = str(err)
-            if err.suggestions:
-                display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
             usage_line = err.usage or Colors.strip_ansi(self.format_usage()).strip()
             hint_line = f"    Run '{cmd_path_str} --help' for full help."
             StreamIO.write_err(f"{usage_line}\n{Colors.error('❌ Error:')} {display_msg}\n{hint_line}")
@@ -800,65 +796,14 @@ class Cli:
             StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{error_panel}")
             sys.exit(err.exit_code)
 
-        display_msg = str(err)
-        if err.suggestions:
-            display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
         StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{Colors.error('❌ Error:')} {display_msg}")
         sys.exit(err.exit_code)
 
-    def _check_eager_token(
-        self,
-        tok: str,
-        *,
-        allow_version: bool,
-        allow_agent: bool,
-        target_cmd: BaseCommand | None,
-        prog_prefix: str,
-        is_single_root: bool,
-    ) -> None:
-        r"""Dispatch eager introspection tokens (`-h`, `-v`, `--schema`, `--help-md`, `--skill`) immediately."""
-        action: EagerAction | None = None
-        if tok in ("-h", "--help"):
-            action = "help"
-        elif allow_version and tok in ("-v", "--version"):
-            action = "version"
-        elif allow_agent:
-            match tok:
-                case "--schema":
-                    action = "schema"
-                case "--help-md":
-                    action = "help_md"
-                case "--skill":
-                    action = "skill"
-        if action is not None:
-            self._emit_eager_action(
-                action,
-                target_cmd=target_cmd,
-                prog_prefix=prog_prefix,
-                is_single_root=is_single_root,
-            )
-
-    @staticmethod
-    def _finalize_json_run(
-        cmd_label: str,
-        ret: Any,
-        messages: Sequence[AgentMessage],
-        caught_exc: Exception | None,
-    ) -> AgentResult:
-        r"""Emit JSON `AgentResult` envelope for success or trapped exception."""
-        if caught_exc is not None:
-            exit_code = getattr(caught_exc, "exit_code", 1)
-            err_env = AgentResult(
-                ok=False,
-                command=cmd_label,
-                messages=tuple(messages),
-                error=AgentErrorSpec(message=str(caught_exc), exit_code=exit_code),
-            )
-            StreamIO.write_json(err_env)
-            sys.exit(exit_code)
-        ok_env = AgentResult(ok=True, command=cmd_label, result=ret, messages=tuple(messages))
-        StreamIO.write_json(ok_env)
-        return ok_env
+    _AGENT_EAGER_MAP: ClassVar[Mapping[str, EagerAction]] = {
+        "--schema": "schema",
+        "--help-md": "help_md",
+        "--skill": "skill",
+    }
 
     def _consume_routing_flag(
         self,
@@ -872,14 +817,20 @@ class Cli:
         modes: list[bool],
     ) -> bool:
         r"""Handle eager actions and global routing flags (`-V`, `--json`, `--dry-run`)."""
-        self._check_eager_token(
-            tok,
-            allow_version=allow_version,
-            allow_agent=allow_agent,
-            target_cmd=target_cmd,
-            prog_prefix=prog_prefix,
-            is_single_root=is_single_root,
-        )
+        action: EagerAction | None = None
+        if tok in ("-h", "--help"):
+            action = "help"
+        elif allow_version and tok in ("-v", "--version"):
+            action = "version"
+        elif allow_agent:
+            action = self._AGENT_EAGER_MAP.get(tok)
+        if action is not None:
+            self._emit_eager_action(
+                action,
+                target_cmd=target_cmd,
+                prog_prefix=prog_prefix,
+                is_single_root=is_single_root,
+            )
         if tok in ("-V", "--verbose"):
             modes[0] = True
             return True
@@ -1143,7 +1094,34 @@ class Cli:
         r"""Route post-capture parse errors or finalize the `--json` execution envelope."""
         if caught_parse is not None:
             self._handle_runtime_parse_error(caught_parse, prepared, messages)
-        return self._finalize_json_run(prepared.cmd_label, ret, messages, caught_exc)
+        if caught_exc is not None:
+            exit_code = getattr(caught_exc, "exit_code", 1)
+            err_env = AgentResult(
+                ok=False,
+                command=prepared.cmd_label,
+                messages=tuple(messages),
+                error=AgentErrorSpec(message=str(caught_exc), exit_code=exit_code),
+            )
+            StreamIO.write_json(err_env)
+            sys.exit(exit_code)
+        ok_env = AgentResult(ok=True, command=prepared.cmd_label, result=ret, messages=tuple(messages))
+        StreamIO.write_json(ok_env)
+        return ok_env
+
+    def _exit_broken_pipe(self) -> Never:
+        r"""Close tracked files, silence broken stdout, and exit with POSIX SIGPIPE code 141."""
+        self.cleanup()
+        if hasattr(sys.stdout, "fileno"):
+            try:
+                fd = sys.stdout.fileno()
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(devnull, fd)
+                finally:
+                    os.close(devnull)
+            except OSError, ValueError, io.UnsupportedOperation:
+                pass
+        sys.exit(141)
 
     def run(self, args: Sequence[str] | None = None) -> Any:
         r"""Parse command-line arguments and execute the matched command.
@@ -1169,32 +1147,39 @@ class Cli:
             assert Cli(command=add).run(["2", "3"]) == 5
             ```
         """
-        prepared = self._prepare_execution(args)
-        if not isinstance(prepared, _PreparedExecution):
-            return prepared
-
-        if prepared.is_json:
-            caught_parse: ParseError | None = None
-            caught_exc: Exception | None = None
-            ret: Any = None
-            with _OutputCaptureContext() as cap:
-                try:
-                    ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-                    if inspect.iscoroutine(ret):
-                        ret = asyncio.run(ret)
-                except ParseError as p_err:
-                    caught_parse = p_err
-                except self.catch_exceptions as exc:
-                    caught_exc = exc
-            return self._finish_json_run(prepared, ret, cap.messages, caught_parse, caught_exc)
-
         try:
-            ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-            return asyncio.run(ret) if inspect.iscoroutine(ret) else ret
-        except ParseError as p_err:
-            self._handle_runtime_parse_error(p_err, prepared)
-        except self.catch_exceptions as exc:
-            self.exit(str(exc), code=getattr(exc, "exit_code", 1))
+            prepared = self._prepare_execution(args)
+            if not isinstance(prepared, _PreparedExecution):
+                return prepared
+
+            if prepared.is_json:
+                caught_parse: ParseError | None = None
+                caught_exc: Exception | None = None
+                ret: Any = None
+                with _OutputCaptureContext() as cap:
+                    try:
+                        ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
+                        if inspect.iscoroutine(ret):
+                            ret = asyncio.run(ret)
+                    except BrokenPipeError:
+                        raise
+                    except ParseError as p_err:
+                        caught_parse = p_err
+                    except self.catch_exceptions as exc:
+                        caught_exc = exc
+                return self._finish_json_run(prepared, ret, cap.messages, caught_parse, caught_exc)
+
+            try:
+                ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
+                return asyncio.run(ret) if inspect.iscoroutine(ret) else ret
+            except BrokenPipeError:
+                raise
+            except ParseError as p_err:
+                self._handle_runtime_parse_error(p_err, prepared)
+            except self.catch_exceptions as exc:
+                self.exit(str(exc), code=getattr(exc, "exit_code", 1))
+        except BrokenPipeError:
+            self._exit_broken_pipe()
 
     async def run_async(self, args: Sequence[str] | None = None) -> Any:
         r"""Parse command-line arguments and await the matched command on the running event loop.
@@ -1209,32 +1194,39 @@ class Cli:
             Any: Return value of the executed command or an [`AgentResult`][clio.agent.AgentResult]
                 in `--json` / `--dry-run` mode.
         """
-        prepared = self._prepare_execution(args)
-        if not isinstance(prepared, _PreparedExecution):
-            return prepared
-
-        if prepared.is_json:
-            caught_parse: ParseError | None = None
-            caught_exc: Exception | None = None
-            ret: Any = None
-            with _OutputCaptureContext() as cap:
-                try:
-                    ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-                    if inspect.iscoroutine(ret):
-                        ret = await ret
-                except ParseError as p_err:
-                    caught_parse = p_err
-                except self.catch_exceptions as exc:
-                    caught_exc = exc
-            return self._finish_json_run(prepared, ret, cap.messages, caught_parse, caught_exc)
-
         try:
-            ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-            return await ret if inspect.iscoroutine(ret) else ret
-        except ParseError as p_err:
-            self._handle_runtime_parse_error(p_err, prepared)
-        except self.catch_exceptions as exc:
-            self.exit(str(exc), code=getattr(exc, "exit_code", 1))
+            prepared = self._prepare_execution(args)
+            if not isinstance(prepared, _PreparedExecution):
+                return prepared
+
+            if prepared.is_json:
+                caught_parse: ParseError | None = None
+                caught_exc: Exception | None = None
+                ret: Any = None
+                with _OutputCaptureContext() as cap:
+                    try:
+                        ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
+                        if inspect.iscoroutine(ret):
+                            ret = await ret
+                    except BrokenPipeError:
+                        raise
+                    except ParseError as p_err:
+                        caught_parse = p_err
+                    except self.catch_exceptions as exc:
+                        caught_exc = exc
+                return self._finish_json_run(prepared, ret, cap.messages, caught_parse, caught_exc)
+
+            try:
+                ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
+                return await ret if inspect.iscoroutine(ret) else ret
+            except BrokenPipeError:
+                raise
+            except ParseError as p_err:
+                self._handle_runtime_parse_error(p_err, prepared)
+            except self.catch_exceptions as exc:
+                self.exit(str(exc), code=getattr(exc, "exit_code", 1))
+        except BrokenPipeError:
+            self._exit_broken_pipe()
 
     def __enter__(self) -> Self:
         r"""Enter the CLI context manager so tracked files and errors are handled on exit."""
@@ -1255,9 +1247,7 @@ class Cli:
                 StreamIO.write_err("\n🛑 Cancelled by user.")
                 sys.exit(1)
             case _ if issubclass(exc_type, BrokenPipeError):
-                devnull = os.open(os.devnull, os.O_WRONLY)
-                os.dup2(devnull, sys.stdout.fileno())
-                sys.exit(130)
+                self._exit_broken_pipe()
             case _ if issubclass(exc_type, PermissionError):
                 StreamIO.write_err(f"🔒 Permission denied: {exc_val}")
                 sys.exit(1)
@@ -1289,6 +1279,119 @@ class Cli:
             if handle not in protected:
                 handle.close()
         self._open_handles.clear()
+
+    def is_tty_stderr(self) -> bool:
+        r"""Return `True` when `stderr` is a live TTY and neither agent nor `--json` capture mode is active.
+
+        Returns:
+            bool: `True` if interactive ANSI progress and colors are safe on `stderr`.
+        """
+        return not self.agent_mode and not AgentResult.is_capturing() and StreamIO.is_tty("stderr")
+
+    @contextmanager
+    def stderr_color(self) -> Generator[None]:
+        r"""Temporarily enable ANSI colors for live TTY `stderr` output even when `stdout` is piped.
+
+        Respects `NO_COLOR` and `TERM=dumb`, and always restores the previous `Colors.ENABLED` state.
+
+        Yields:
+            None: Active context with `stderr`-appropriate `Colors.ENABLED`.
+        """
+        prev = Colors.ENABLED
+        if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+            Colors.ENABLED = False
+        elif not prev and self.is_tty_stderr():
+            Colors.ENABLED = True
+        try:
+            yield
+        finally:
+            Colors.ENABLED = prev
+
+    def emit_step(
+        self,
+        step: str,
+        elapsed_s: float,
+        metrics: Mapping[str, Any] | None = None,
+        *,
+        prefix: str | None = None,
+    ) -> None:
+        r"""Emit an aligned verbose pipeline step line to `stderr` (or the active `--json` sink).
+
+        Args:
+            step (str): Step name (such as `"filter"`, `"download"`, or `"align"`).
+            elapsed_s (float): Step duration in seconds (`< 1.0` formatted in `ms`, otherwise `s`).
+            metrics (Mapping[str, Any] | None): Optional key-value counters formatted with thousands commas for integers.
+            prefix (str | None): Optional command prefix rendered as `"{prefix} · {step}"` for piped multi-stage runs.
+        """
+        if not self.verbose:
+            return
+        label = f"{prefix} · {step}" if prefix else step
+        width = 22 if prefix else 18
+        dur = f"{elapsed_s * 1000:7.1f} ms" if elapsed_s < 1.0 else f"{elapsed_s:8.2f} s"
+        metrics_str = ", ".join(
+            f"{k}={int(v):,}" if isinstance(v, numbers.Integral) and not isinstance(v, bool) else f"{k}={v}"
+            for k, v in (metrics or {}).items()
+        )
+        suffix = f"  ({metrics_str})" if metrics_str else ""
+        clear = "\r\033[2K" if self.is_tty_stderr() else ""
+        with self.stderr_color():
+            self.msg(f"{clear}  {Colors.cyan(f'{label:<{width}}')} {dur}{suffix}")
+
+    def emit_box(self, title: str, lines: Sequence[str], *, enabled: bool = True) -> None:
+        r"""Emit a rounded summary panel to `stderr` in verbose mode when `enabled` is `True`.
+
+        Args:
+            title (str): Box header title.
+            lines (Sequence[str]): Body lines rendered inside the box.
+            enabled (bool): Skip rendering when `False` (for example when output is piped downstream).
+        """
+        if not enabled or not self.verbose:
+            return
+        clear = "\r\033[2K" if self.is_tty_stderr() else ""
+        with self.stderr_color():
+            self.msg(f"{clear}{Colors.box('\n'.join(lines), title=title)}")
+
+    @contextmanager
+    def live_status(
+        self,
+        initial: str,
+        *,
+        is_piped: bool = False,
+    ) -> Generator[tuple[Callable[[str], None] | None, Callable[[Any], None] | None]]:
+        r"""Manage a live `stderr` spinner and step-event callback, suppressing animation when piped.
+
+        When `is_piped=True` (`stdin` or `stdout` is a pipe) or `stderr` is not an interactive
+        TTY, suppresses the cursor-parking spinner and prefixes verbose step lines with the
+        stage name before `" · "` in `initial`. Otherwise runs an interactive spinner and
+        updates its label on each completed step.
+
+        Args:
+            initial (str): Initial status label (such as `"fetch · resolving"`).
+            is_piped (bool): Set `True` when `stdin` or `stdout` is attached to a pipe.
+
+        Yields:
+            tuple[Callable[[str], None] | None, Callable[[Any], None] | None]: A `(update_fn, on_step)`
+                pair where `update_fn` updates spinner text (or `None` when suppressed) and
+                `on_step` accepts any event exposing `.step`, `.elapsed_s`, and `.metrics`.
+        """
+        if is_piped or not self.is_tty_stderr():
+            prefix = initial.split(" · ", 1)[0] if is_piped else None
+
+            def _on_piped_step(ev: Any) -> None:
+                self.emit_step(ev.step, ev.elapsed_s, ev.metrics, prefix=prefix)
+
+            yield None, (_on_piped_step if self.verbose else None)
+            return
+
+        with self.spinner(initial) as sp:
+
+            def _on_tty_step(ev: Any) -> None:
+                sp.update(f"{ev.step} · complete")
+                if self.verbose:
+                    with sp._lock:
+                        self.emit_step(ev.step, ev.elapsed_s, ev.metrics)
+
+            yield sp.update, _on_tty_step
 
     def msg(self, msg: str | None) -> None:
         r"""Write a status message to standard error when verbose mode (`-V` / `--verbose`) is active.

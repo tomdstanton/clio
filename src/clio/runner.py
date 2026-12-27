@@ -713,14 +713,17 @@ class Runner:
             cls._emit_error(err, command_label=target_raw, json_requested=json_req)
             raise AssertionError("unreachable") from err  # pragma: no cover
 
-        result = cli.run(target_args)
-        if result is not None and not isinstance(result, AgentResult):
-            if isinstance(result, (dict, list)):
-                StreamIO.write_json(result)
-            else:
-                serialized = AgentResult.serialize(result)
-                if isinstance(serialized, (dict, list)):
-                    StreamIO.write_json(serialized)
+        try:
+            result = cli.run(target_args)
+            if result is not None and not isinstance(result, AgentResult):
+                if isinstance(result, (dict, list)):
+                    StreamIO.write_json(result)
                 else:
-                    StreamIO.write(str(serialized))
+                    serialized = AgentResult.serialize(result)
+                    if isinstance(serialized, (dict, list)):
+                        StreamIO.write_json(serialized)
+                    else:
+                        StreamIO.write(str(serialized))
+        except BrokenPipeError:
+            cli._exit_broken_pipe()
         return None

@@ -29,11 +29,11 @@ class BenchmarkCharts:
     @staticmethod
     def _live_theme() -> Any:
         return xy.theme(
-            background="var(--clio-chart-bg, #ffffff)",
-            plot_background="var(--clio-chart-plot, #faf8ff)",
-            grid_color="var(--clio-chart-grid, #e2e8f0)",
-            axis_color="var(--clio-chart-axis, #cbd5e1)",
-            text_color="var(--clio-chart-text, #334155)",
+            background="var(--clio-chart-bg, #f4efe0)",
+            plot_background="var(--clio-chart-plot, #faf6ea)",
+            grid_color="var(--clio-chart-grid, #dfd7c2)",
+            axis_color="var(--clio-chart-axis, #bfb399)",
+            text_color="var(--clio-chart-text, #382e25)",
         )
 
     @classmethod
@@ -133,7 +133,7 @@ class BenchmarkCharts:
                 orientation="horizontal",
                 mode="grouped",
                 series=["Median (µs)", "P95 (µs)"],
-                colors=["#8b5cf6", "#06b6d4"],
+                colors=["#9e341e", "#c88732"],
                 width=0.72,
                 corner_radius=3.5,
                 opacity=0.92,
@@ -194,7 +194,7 @@ class BenchmarkCharts:
                 orientation="horizontal",
                 mode="stacked",
                 series=["Frozen Slotted (Bytes)", "Avoided __dict__ Overhead (Bytes)"],
-                colors=["#8b5cf6", "#06b6d4"],
+                colors=["#9e341e", "#c88732"],
                 width=0.72,
                 corner_radius=3.0,
                 opacity=0.9,

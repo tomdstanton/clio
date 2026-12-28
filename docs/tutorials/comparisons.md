@@ -28,7 +28,7 @@ All clio and [argparse](https://docs.python.org/3/library/argparse.html) example
 
 For startup and parsing timings, see [Performance Benchmarks](../benchmarks.md).
 
-## 1. A Single Function and `--help` from Docstrings
+## I. A Single Function and `--help` from Docstrings
 
 Suppose you already wrote a plain Python function with [type hints](https://docs.python.org/3/library/typing.html) and a [docstring](https://peps.python.org/pep-0257/). With clio, you pass that function straight to [Cli][clio.cli.Cli] without repeating parameter names, types, default values, or help descriptions anywhere else.
 
@@ -144,7 +144,7 @@ Suppose you already wrote a plain Python function with [type hints](https://docs
 
 Notice how [argparse](https://docs.python.org/3/library/argparse.html) and [Click](https://click.palletsprojects.com/) make you declare each parameter twice (once in the parser or decorators, and again in the function signature), while [Typer](https://typer.tiangolo.com/) puts help text inside `Annotated[..., typer.Option(...)]` wrappers instead of reading your docstring.
 
-## 2. File Paths, Fixed Choices, and Lists
+## II. File Paths, Fixed Choices, and Lists
 
 Everyday scripts often accept one or more file [Path](https://docs.python.org/3/library/pathlib.html#pathlib.Path) values and restrict an option to a small set of allowed strings. clio reads standard Python [Literal](https://docs.python.org/3/library/typing.html#typing.Literal), [Enum](https://docs.python.org/3/library/enum.html), `list[Path]`, and [Arg][clio.arg.Arg] short-flag metadata directly.
 
@@ -277,7 +277,7 @@ Everyday scripts often accept one or more file [Path](https://docs.python.org/3/
         typer.run(export_rows)
     ```
 
-## 3. Grouping Subcommands
+## III. Grouping Subcommands
 
 As a script grows into a multi-command tool (like `git add` and `git status`), you group related actions under subcommands. In clio, each [Command][clio.command.Command] subclass is inspected only when the user actually runs that subcommand, so adding dozens of subcommands does not slow down startup.
 
@@ -430,7 +430,7 @@ As a script grows into a multi-command tool (like `git add` and `git status`), y
         app()
     ```
 
-## 4. Sharing Settings Across Commands with a Dataclass
+## IV. Sharing Settings Across Commands with a Dataclass
 
 When several subcommands share the same options (such as a table delimiter and header flag), repeating those flags on every command quickly drifts out of sync. In clio, put the shared fields in a standard Python [dataclass](https://docs.python.org/3/library/dataclasses.html) and accept it as a normal parameter. clio turns every field into a command-line option automatically, and even adds prefixes cleanly if a command needs two copies of the same dataclass (like `source` and `target`).
 
@@ -665,7 +665,7 @@ When several subcommands share the same options (such as a table delimiter and h
         app()
     ```
 
-## 5. Spinners, Running Plain Scripts, and `--json` Output
+## V. Spinners, Running Plain Scripts, and `--json` Output
 
 Real command-line tools often show progress while running for a person, yet need clean [JSON](https://www.json.org/) output when called from a script or AI assistant. clio includes a terminal [Spinner][clio.spinner.Spinner] that automatically stays silent when `--json` is passed, and turning on `enable_agent_flags=True` adds `--json`, `--dry-run`, `--schema`, `--help-md`, and `--skill` with zero extra code.
 

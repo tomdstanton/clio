@@ -46,7 +46,7 @@ pip install pyclio
 
 ## Basic Usage
 
-### 1. Turn a function into a command-line tool
+### I. Turn a function into a command-line tool
 
 Write a normal Python function with [type hints](https://docs.python.org/3/library/typing.html) and a [docstring](https://peps.python.org/pep-0257/), then pass it to [Cli](https://tomdstanton.github.io/clio/reference/clio/cli/#clio.cli.Cli):
 
@@ -78,7 +78,7 @@ python greet.py Alice --times 2 --shout
 python greet.py --help
 ```
 
-### 2. Group subcommands and share settings with a dataclass
+### II. Group subcommands and share settings with a dataclass
 
 Organize larger tools into [Command](https://tomdstanton.github.io/clio/reference/clio/command/#clio.command.Command) subclasses, customize short flags with [Arg](https://tomdstanton.github.io/clio/reference/clio/arg/#clio.arg.Arg), and group reusable options inside a standard Python [dataclass](https://docs.python.org/3/library/dataclasses.html). Every field in the dataclass automatically becomes a command-line option:
 
@@ -132,7 +132,7 @@ if __name__ == "__main__":
 python tabletool.py summarize sales.csv -d ";" --skip-header
 ```
 
-### 3. Run existing Python files, plus flags for scripts and AI tools
+### III. Run existing Python files, plus flags for scripts and AI tools
 
 You can call any existing Python function, dataclass, or module straight from the terminal without even importing clio. When a script or AI assistant needs machine-readable output, clio also provides optional flags out of the box:
 

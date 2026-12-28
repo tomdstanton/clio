@@ -37,6 +37,7 @@ extra_javascript = [
 
 [project.theme]
 custom_dir = "docs/overrides"
+logo = "assets/favicon.svg"
 favicon = "assets/favicon.svg"
 language = "en"
 features = [
@@ -65,7 +66,6 @@ features = [
 ]
 
 [project.theme.icon]
-logo = "lucide/terminal"
 repo = "fontawesome/brands/github"
 
 [project.theme.font]
@@ -74,22 +74,24 @@ code = "IBM Plex Mono"
 
 [[project.theme.palette]]
 media = "(prefers-color-scheme)"
+primary = "custom"
+accent = "custom"
 toggle.icon = "lucide/sun-moon"
 toggle.name = "Switch to light mode"
 
 [[project.theme.palette]]
 media = "(prefers-color-scheme: light)"
 scheme = "default"
-primary = "orange"
-accent = "amber"
+primary = "custom"
+accent = "custom"
 toggle.icon = "lucide/sun"
 toggle.name = "Switch to dark mode"
 
 [[project.theme.palette]]
 media = "(prefers-color-scheme: dark)"
 scheme = "slate"
-primary = "orange"
-accent = "amber"
+primary = "custom"
+accent = "custom"
 toggle.icon = "lucide/moon"
 toggle.name = "Switch to system preference"
 
@@ -134,9 +136,9 @@ assets_exclude = ["upload.wikimedia.org/*", "https://upload.wikimedia.org/*"]
 enabled = true
 
 [project.plugins.social.cards_layout_options]
-background_color = "#0f172a"
-color = "#f8fafc"
-font_family = "Inter"
+background_color = "#8c2d19"
+color = "#f9f7ec"
+font_family = "Marcellus"
 
 [project.plugins.git-revision-date-localized]
 enabled = true

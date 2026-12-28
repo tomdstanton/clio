@@ -4,11 +4,9 @@ site_name = "clio docs"
 site_description = "Fast, lightweight, agent-native CLI framework for modern Python"
 site_author = "Tom Stanton"
 copyright = "Copyright &copy; 2026 Tom Stanton, clio"
-
 repo_url = "https://github.com/tomdstanton/clio"
 repo_name = "tomdstanton/clio"
 edit_uri = "edit/main/docs/"
-
 nav = [
   { "Overview" = [
     { "Home" = "index.md" },
@@ -28,7 +26,6 @@ nav = [
     "roadmap.md",
   ] },
 ]
-
 extra_css = [
   "stylesheets/extra.css",
 ]
@@ -39,7 +36,6 @@ extra_javascript = [
 
 [project.theme]
 custom_dir = "docs/overrides"
-logo = "assets/favicon.svg"
 favicon = "assets/favicon.svg"
 language = "en"
 features = [
@@ -69,6 +65,7 @@ features = [
 
 [project.theme.icon]
 repo = "fontawesome/brands/github"
+logo = "lucide/terminal"
 
 [project.theme.font]
 text = "Marcellus"

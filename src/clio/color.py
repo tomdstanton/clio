@@ -8,7 +8,7 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, Self
+from typing import Any, ClassVar, Literal, Never, Self, final
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +163,7 @@ BoxStyle.DOUBLE = BoxStyle("╔", "╗", "╚", "╝", "═", "║")
 BoxStyle.ASCII = BoxStyle("+", "+", "+", "+", "-", "|")
 
 
+@final
 class Colors:
     r"""Static namespace of terminal color constants, styling helpers, ANSI-safe wrapping, and boxes.
 
@@ -273,13 +274,13 @@ class Colors:
         r"(?:\x1b\[[0-9;]*m)*(?<!\x1b)\[[^\n\]]+\](?:\x1b\[[0-9;]*m)*|\S+|\s+"
     )
 
-    def __init__(self) -> None:
-        r"""Prevent instantiation of namespace class.
+    def __new__(cls, *_args: object, **_kwargs: object) -> Never:
+        r"""Prevent instantiation of static namespace class.
 
         Raises:
             TypeError: Always raised when instantiated.
         """
-        raise TypeError("The Colors class is a namespace and cannot be instantiated.")
+        raise TypeError("The Colors class is a static namespace and cannot be instantiated.")
 
     # --- Text Formatting Modifiers ---
     RESET = "\033[0m"
@@ -289,7 +290,6 @@ class Colors:
     UNDERLINE = "\033[4m"
     BLINK = "\033[5m"
     REVERSE = "\033[7m"
-    INVERT = "\033[7m"
     HIDDEN = "\033[8m"
     STRIKETHROUGH = "\033[9m"
 
@@ -306,7 +306,6 @@ class Colors:
     # --- Bright Foreground Colors (90-97) ---
     BRIGHT_BLACK = "\033[90m"
     GRAY = "\033[90m"
-    GREY = "\033[90m"
     BRIGHT_RED = "\033[91m"
     BRIGHT_GREEN = "\033[92m"
     BRIGHT_YELLOW = "\033[93m"
@@ -338,7 +337,6 @@ class Colors:
     # --- Bright Background Colors (100-107) ---
     BG_BRIGHT_BLACK = "\033[100m"
     BG_GRAY = "\033[100m"
-    BG_GREY = "\033[100m"
     BG_BRIGHT_RED = "\033[101m"
     BG_BRIGHT_GREEN = "\033[102m"
     BG_BRIGHT_YELLOW = "\033[103m"

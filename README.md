@@ -70,7 +70,7 @@ def greet(name: str, *, times: int = 1, shout: bool = False) -> None:
 
 
 if __name__ == "__main__":
-    Cli(prog="greet", command=greet).run()
+    Cli(prog="greet", command=greet)()
 ```
 
 <!-- termynal -->
@@ -146,7 +146,7 @@ class SummarizeCommand(Command):
 
 
 if __name__ == "__main__":
-    Cli(prog="tabletool", version="0.1.0", commands=[SummarizeCommand], enable_agent_flags=True).run()
+    Cli(prog="tabletool", version="0.1.0", commands=[SummarizeCommand], enable_agent_flags=True)()
 ```
 
 <!-- termynal -->

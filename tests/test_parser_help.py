@@ -56,7 +56,7 @@ def test_help_formatter_synopsis_sections_and_fuzzy_errors(
     assert "Footer note." in help_output
 
     with pytest.raises(SystemExit) as exc_info:
-        cli.run(["leafcomman"])
+        cli(["leafcomman"])
     assert exc_info.value.code == 2
     stderr = capsys.readouterr().err
     assert "╭─ Error" in stderr
@@ -104,7 +104,7 @@ def test_native_scanner_strict_semantics_tuples_negatives_and_bool_overrides(
             }
 
     cli = Cli(prog="calc", commands=[ComputeCmd])
-    res = cli.run(
+    res = cli(
         [
             "compute",
             "--delta",
@@ -136,8 +136,8 @@ def test_native_scanner_strict_semantics_tuples_negatives_and_bool_overrides(
         "cache": False,
         "priority": Priority.HIGH,
     }
-    assert cli.run(["compute", "plain", "-3.25"])["offset"] == -3.25
-    assert cli.run(["compute", "item", "--cache=false"])["cache"] is False
+    assert cli(["compute", "plain", "-3.25"])["offset"] == -3.25
+    assert cli(["compute", "item", "--cache=false"])["cache"] is False
 
     for bad, snippet in (
         (["compute", "item", "--no-cache=true"], "ignored explicit argument"),
@@ -145,7 +145,7 @@ def test_native_scanner_strict_semantics_tuples_negatives_and_bool_overrides(
         (["compute", "item", "-n5"], "Did you mean '-n'?"),
     ):
         with pytest.raises(SystemExit) as exc_info:
-            cli.run(bad)
+            cli(bad)
         assert exc_info.value.code == 2
         assert snippet in capsys.readouterr().err
 
@@ -204,7 +204,7 @@ def test_scanner_edge_cases_and_positional_tuples(
     assert "[env: LONG_CFG_ENV]" in " ".join(help_str.split())
 
     cli = Cli(prog="edge", commands=[PositionalEdgesCmd, _BranchGroup], enable_agent_flags=True)
-    res = cli.run(
+    res = cli(
         ["posedges", "f1", "f2", "7", "ok", "--stages", "dev", "prod", "--flag-bool", "true", "--req-opt", "10", "20"]
     )
     assert res["sources"] == ["f1", "f2"] and res["pair"] == (7, "ok")
@@ -221,7 +221,7 @@ def test_scanner_edge_cases_and_positional_tuples(
         ["posedges", "a", "7", "ok", "--req-opt", "1", "--stages", "invalid"],
     ):
         with pytest.raises(SystemExit) as exc_info:
-            cli.run(bad_args)
+            cli(bad_args)
         assert exc_info.value.code == 2
         capsys.readouterr()
 
@@ -298,7 +298,7 @@ def test_boxed_help_panels_arg_groups_and_auto_unboxing(
     assert "╭─" not in unboxed_help and "{rolling|canary}" not in unboxed_help
 
     with pytest.raises(SystemExit) as err_exc:
-        unboxed_app.run(["bundle.tar", "us-east", "--hos", "api.internal"])
+        unboxed_app(["bundle.tar", "us-east", "--hos", "api.internal"])
     assert err_exc.value.code == 2
     unboxed_err = Colors.strip_ansi(capsys.readouterr().err)
     assert "╭─ Error" not in unboxed_err and "Did you mean '--host'?" in unboxed_err

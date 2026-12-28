@@ -69,7 +69,7 @@ def test_progress_disabled_fast_path_and_gating(monkeypatch: pytest.MonkeyPatch)
     old_out = sys.stdout
     try:
         sys.stdout = _FakeOut(out_buf, encoding="utf-8")
-        Cli(prog="pjson", commands=[JsonProgCmd], enable_agent_flags=True).run(["run", "--json"])
+        Cli(prog="pjson", commands=[JsonProgCmd], enable_agent_flags=True)(["run", "--json"])
         sys.stdout.flush()
         payload = json.loads(out_buf.getvalue())
     finally:

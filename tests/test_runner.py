@@ -139,9 +139,13 @@ if __name__ == "__main__":
     assert Runner.main([f"{ext_script}:summarize_records", "notes.txt", "--shout"]) is None
     assert json.loads(capsys.readouterr().out) == {"label": "NOTES.TXT", "limit": 5}
 
-    # Async target via Runner.run and Runner.run_async
+    # Async target via Runner.run synchronously and awaited inside a running event loop
     assert Runner.run(f"{ext_script}:async_pipeline", ["ab", "cd", "--multiplier", "3"]) == ["ababab", "cdcdcd"]
-    assert asyncio.run(Runner.run_async(f"{ext_script}:async_pipeline", ["x", "--multiplier", "4"])) == ["xxxx"]
+
+    async def _run_async_target() -> list[str]:
+        return await Runner.run(f"{ext_script}:async_pipeline", ["x", "--multiplier", "4"])
+
+    assert asyncio.run(_run_async_target()) == ["xxxx"]
 
     # Pure @dataclass hydration, fused callable @dataclass + __call__, and `:Cls.method` instance dispatch
     assert Runner.main([f"{ext_script}:ModelHyperParams", "--lr", "0.02", "--json"]) is None
@@ -176,7 +180,7 @@ if __name__ == "__main__":
     mod_cli = Runner.build_cli(str(ext_script))
     discovered_names = [cmd.name for cmd in mod_cli.commands]
     assert discovered_names == ["exporttask", "mathops", "summarize_records", "async_pipeline", "failing_task"]
-    assert mod_cli.run(["mathops", "add", "19", "--b", "23"]) == 42
+    assert mod_cli(["mathops", "add", "19", "--b", "23"]) == 42
 
 
 def test_runner_packages_embedded_cli_flags_and_dunder_main(
@@ -245,7 +249,7 @@ def test_runner_packages_embedded_cli_flags_and_dunder_main(
     monkeypatch.setenv("CLIO_AGENT", "1")
     with pytest.raises(SystemExit):
         Runner.main([f"{tmp_path / 'missing.py'}:fn"])
-    assert "clio: error:" in capsys.readouterr().err
+    assert "❌ Error:" in capsys.readouterr().err
 
     monkeypatch.delenv("CLIO_AGENT", raising=False)
     monkeypatch.setenv("TERM", "xterm-256color")
@@ -257,7 +261,7 @@ def test_runner_packages_embedded_cli_flags_and_dunder_main(
     monkeypatch.setenv("TERM", "dumb")
     with pytest.raises(SystemExit):
         Runner.main([f"{pkg_dir / 'ops.py'}:add_offse"])
-    assert "Did you mean:" in capsys.readouterr().err
+    assert "Did you mean" in capsys.readouterr().err
     monkeypatch.setenv("TERM", "xterm-256color")
 
     monkeypatch.setattr(sys, "argv", ["clio", f"{pkg_dir / 'ops.py'}:add_offset", "5", "--json"])

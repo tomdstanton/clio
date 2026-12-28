@@ -1,6 +1,5 @@
 r"""Zero-thread, TTY-gated, cadence-throttled terminal progress bar (`Progress`, `ProgressConfig`)."""
 
-import os
 import shutil
 import sys
 import time
@@ -10,7 +9,7 @@ from contextvars import Token
 from dataclasses import dataclass
 from typing import IO, Any, ClassVar, Self
 
-from clio.agent import AgentResult, StreamIO
+from clio.agent import StreamIO
 from clio.color import Colors, Style
 from clio.spinner import Spinner
 
@@ -148,16 +147,8 @@ class Progress[T = Any]:
             enabled (bool): Set `False` to force a silent no-op regardless of TTY status.
         """
         target_stream: IO[Any] = sys.stderr if stream is None else stream
-        is_agent = AgentResult.detect_agent_mode() if agent_mode is None else agent_mode
         self._stream: IO[Any] = target_stream
-        self._enabled: bool = bool(
-            enabled
-            and not AgentResult.is_capturing()
-            and not is_agent
-            and os.environ.get("TERM") != "dumb"
-            and hasattr(target_stream, "isatty")
-            and target_stream.isatty()
-        )
+        self._enabled: bool = bool(enabled and StreamIO.is_interactive(target_stream, agent_mode=agent_mode))
         self._description: str = description
         self._iterable: Iterable[T] | None = iterable
         if total is None and isinstance(iterable, Sized):
@@ -229,14 +220,6 @@ class Progress[T = Any]:
 
     @staticmethod
     def _resolve_columns() -> int:
-        env_cols = os.environ.get("COLUMNS")
-        if env_cols is not None:
-            try:
-                parsed = int(env_cols)
-                if parsed > 0:
-                    return max(20, parsed)
-            except ValueError:
-                pass
         return max(20, shutil.get_terminal_size((80, 20)).columns)
 
     @staticmethod

@@ -1,4 +1,4 @@
-r"""Pre-compiled argument binding and command execution plans (`DataclassBinding`, `CallPlan`, `CommandSpec`)."""
+r"""Pre-compiled command execution plans and cached command specifications (`CallPlan`, `CommandSpec`)."""
 
 import dataclasses
 import types
@@ -6,215 +6,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Self
 
-from clio.docstr import CompiledSpecs, DataclassTree, DocstringParser, DocstringSpec
+from clio.arg import ParameterSpec
+from clio.docstr import CompiledSpecs, DataclassBinding, DocstringParser
 from clio.parser import ScanPlan
-
-
-@dataclass(frozen=True, slots=True)
-class DataclassBinding:
-    r"""Reusable plan for building a `@dataclass` (and any nested `@dataclass` fields) from parsed CLI flags.
-
-    Attributes:
-        param_name (str): Parameter or field name on the target callable or parent dataclass (`""` for the root class).
-        dc_cls (type[Any]): Target `@dataclass` class to instantiate.
-        field_map (tuple[tuple[str, str], ...]): Pairs of `(dataclass_field, cli_param_name)` for direct fields.
-        nested (tuple[DataclassBinding, ...]): Child bindings for nested `@dataclass` fields.
-        required_fields (tuple[tuple[str, str], ...]): Pairs of `(dataclass_field, cli_flag)` for required fields
-            checked whenever an optional `Dataclass | None` group becomes active.
-        optional_none (bool): Whether the parameter defaults to `None` and is only built if at least one of its
-            flags is supplied.
-        is_positional_only (bool): Whether this dataclass is passed as a positional-only argument.
-        default_instance (Any): Default dataclass instance updated via `dataclasses.replace()` when provided.
-
-    Examples:
-        ```python
-        from dataclasses import dataclass, field
-        from clio.docstr import DocstringParser
-        from clio.plan import DataclassBinding
-
-
-        @dataclass
-        class Endpoint:
-            host: str
-            port: int = 8080
-
-
-        _, tree = DocstringParser.compile_dataclass(Endpoint)
-        binding = DataclassBinding.from_tree(tree)
-        assert binding.hydrate({"host": "localhost", "port": 9000}) == Endpoint("localhost", 9000)
-        ```
-    """
-
-    param_name: str
-    dc_cls: type[Any]
-    field_map: tuple[tuple[str, str], ...] = ()
-    nested: tuple[DataclassBinding, ...] = ()
-    required_fields: tuple[tuple[str, str], ...] = ()
-    optional_none: bool = False
-    is_positional_only: bool = False
-    default_instance: Any = None
-
-    @classmethod
-    def from_tree(cls, tree: DataclassTree) -> Self:
-        r"""Build a recursive `DataclassBinding` from a compiled [`DataclassTree`][clio.docstr.DataclassTree].
-
-        Args:
-            tree (DataclassTree): Unpacked dataclass blueprint produced by [`DocstringParser`][clio.docstr.DocstringParser].
-
-        Returns:
-            Self: Runtime binding ready to validate and construct `tree.dc_cls`.
-        """
-        return cls(
-            param_name=tree.param_name,
-            dc_cls=tree.dc_cls,
-            field_map=tree.field_map,
-            nested=tuple(cls.from_tree(ch) for ch in tree.nested),
-            required_fields=tree.required_fields,
-            optional_none=tree.optional_none,
-            is_positional_only=tree.is_positional_only,
-            default_instance=tree.default_instance,
-        )
-
-    def consumed_cli_names(self) -> frozenset[str]:
-        r"""Return every CLI parameter name owned by this dataclass and its nested dataclasses.
-
-        Returns:
-            frozenset[str]: All CLI parameter names consumed by this subtree.
-        """
-        names = {cli_name for _, cli_name in self.field_map}
-        for child in self.nested:
-            names.update(child.consumed_cli_names())
-        return frozenset(names)
-
-    def is_activated(self, provided: frozenset[str] | None, values: Mapping[str, Any]) -> bool:
-        r"""Check whether any CLI flag or environment variable in this dataclass subtree was supplied.
-
-        Args:
-            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
-            values (Mapping[str, Any]): Parsed parameter values keyed by CLI parameter name.
-
-        Returns:
-            bool: `True` if at least one field in this dataclass or a nested child was supplied.
-        """
-        if provided is not None:
-            if any(cli_name in provided for _, cli_name in self.field_map):
-                return True
-            return any(child.is_activated(provided, values) for child in self.nested)
-        if any(cli_name in values and values[cli_name] is not None for _, cli_name in self.field_map):
-            return True
-        return any(child.is_activated(None, values) for child in self.nested)
-
-    def inactive_cli_names(
-        self,
-        provided: frozenset[str] | None,
-        values: Mapping[str, Any],
-    ) -> set[str]:
-        r"""Return CLI parameter names belonging to unused optional (`| None`) dataclass subtrees.
-
-        Args:
-            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
-            values (Mapping[str, Any]): Parsed parameter values keyed by CLI parameter name.
-
-        Returns:
-            set[str]: CLI parameter names whose owning optional dataclass remained `None`.
-        """
-        if self.optional_none and not self.is_activated(provided, values):
-            return set(self.consumed_cli_names())
-        inactive: set[str] = set()
-        for child in self.nested:
-            inactive.update(child.inactive_cli_names(provided, values))
-        return inactive
-
-    def missing_required_flags(
-        self,
-        provided: frozenset[str] | None,
-        values: Mapping[str, Any],
-        *,
-        skip_fields: frozenset[str] = frozenset(),
-    ) -> list[str]:
-        r"""Find any missing required CLI flags inside active (including newly activated optional) dataclasses.
-
-        Args:
-            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
-            values (Mapping[str, Any]): Parsed parameter values keyed by CLI parameter name.
-            skip_fields (frozenset[str]): Field names to skip (for example defaulted constructor fields
-                overridden by a method parameter).
-
-        Returns:
-            list[str]: Missing CLI flag labels (empty when all required fields are present).
-        """
-        if self.optional_none and not self.is_activated(provided, values):
-            return []
-        cli_by_field = dict(self.field_map)
-        missing: list[str] = []
-        for dc_field, flag_label in self.required_fields:
-            if dc_field in skip_fields:
-                continue
-            cli_name = cli_by_field.get(dc_field, dc_field)
-            present = (
-                (cli_name in provided)
-                if provided is not None
-                else (cli_name in values and values[cli_name] is not None)
-            )
-            if not present:
-                missing.append(flag_label)
-        for child in self.nested:
-            if child.param_name not in skip_fields:
-                missing.extend(child.missing_required_flags(provided, values))
-        return missing
-
-    def resolve_fields(
-        self,
-        values: Mapping[str, Any],
-        *,
-        provided: frozenset[str] | None = None,
-        skip_fields: frozenset[str] = frozenset(),
-    ) -> dict[str, Any]:
-        r"""Collect direct and nested keyword arguments needed to construct `self.dc_cls`.
-
-        Args:
-            values (Mapping[str, Any]): Parsed CLI parameter values.
-            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
-            skip_fields (frozenset[str]): Field names to exclude from the returned mapping.
-
-        Returns:
-            dict[str, Any]: Keyword arguments keyed by `self.dc_cls` field names.
-        """
-        dc_kwargs: dict[str, Any] = {}
-        for dc_field, cli_name in self.field_map:
-            if dc_field not in skip_fields and cli_name in values:
-                dc_kwargs[dc_field] = values[cli_name]
-        for child in self.nested:
-            if child.param_name not in skip_fields:
-                dc_kwargs[child.param_name] = child.hydrate(values, provided=provided)
-        return dc_kwargs
-
-    def hydrate(
-        self,
-        values: Mapping[str, Any],
-        *,
-        provided: frozenset[str] | None = None,
-        skip_fields: frozenset[str] = frozenset(),
-    ) -> Any:
-        r"""Construct (or update) an instance of `self.dc_cls` from parsed CLI values.
-
-        Returns `None` when `optional_none` is `True` and none of this dataclass's flags were
-        provided. If `default_instance` is set, returns a copy updated via `dataclasses.replace()`.
-
-        Args:
-            values (Mapping[str, Any]): Parsed CLI parameter values.
-            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
-            skip_fields (frozenset[str]): Field names to omit from construction.
-
-        Returns:
-            Any: Constructed `self.dc_cls` instance, or `None` if this optional dataclass was inactive.
-        """
-        if self.optional_none and not self.is_activated(provided, values):
-            return None
-        dc_kwargs = self.resolve_fields(values, provided=provided, skip_fields=skip_fields)
-        if self.default_instance is not None and isinstance(self.default_instance, self.dc_cls):
-            return dataclasses.replace(self.default_instance, **dc_kwargs)
-        return self.dc_cls(**dc_kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +33,7 @@ class CallPlan:
 
     Examples:
         ```python
+        from clio.docstr import DocstringParser
         from clio.plan import CallPlan
 
 
@@ -246,7 +41,7 @@ class CallPlan:
             return base**exp
 
 
-        plan = CallPlan.compile_callable(power)
+        plan = CallPlan.from_compiled(DocstringParser.compile_callable(power))
         assert plan.invoke_callable(power, {"base": 3, "exp": 4}) == 81
         ```
     """
@@ -274,10 +69,8 @@ class CallPlan:
         Returns:
             Self: Ready-to-use `CallPlan`.
         """
-        dc_bindings = tuple(DataclassBinding.from_tree(tree) for tree in compiled.dc_trees)
-        self_dc_binding = (
-            DataclassBinding.from_tree(compiled.self_dc_tree) if compiled.self_dc_tree is not None else None
-        )
+        dc_bindings = compiled.dc_bindings
+        self_dc_binding = compiled.self_dc_binding
         consumed: set[str] = set(compiled.pos_params) | set(compiled.kw_params) | set(compiled.init_only_names)
         for binding in dc_bindings:
             consumed.update(binding.consumed_cli_names())
@@ -308,47 +101,6 @@ class CallPlan:
             consumed_names=frozenset(consumed),
             simple_kw_names=simple_kw,
         )
-
-    @classmethod
-    def compile_callable(
-        cls,
-        call_fn: Callable[..., Any],
-        *,
-        owner: Any = None,
-        allow_self_dc: bool = False,
-    ) -> Self:
-        r"""Compile a `CallPlan` for any synchronous or `async` Python callable.
-
-        Args:
-            call_fn (Callable[..., Any]): Function or method to compile.
-            owner (Any): Optional enclosing class used for forward references and dataclass fusion.
-            allow_self_dc (bool): If `True` and `owner` is a `@dataclass`, fuse `owner`'s fields into the plan.
-
-        Returns:
-            Self: Compiled `CallPlan`.
-        """
-        self_dc_cls = owner if (allow_self_dc and isinstance(owner, type) and dataclasses.is_dataclass(owner)) else None
-        compiled = DocstringParser.compile_callable(
-            call_fn,
-            owner=owner,
-            doc_source=owner if self_dc_cls is not None else None,
-            self_dc_cls=self_dc_cls,
-        )
-        return cls.from_compiled(compiled, has_custom_call=True)
-
-    @classmethod
-    def compile(cls, cmd_cls: type[Any]) -> Self:
-        r"""Compile a `CallPlan` for a command class's `__call__` method.
-
-        Args:
-            cmd_cls (type[Any]): Target command class.
-
-        Returns:
-            Self: Compiled `CallPlan` (with `has_custom_call=False` for groups without `__call__`).
-        """
-        if not DocstringParser.has_custom_call(cmd_cls):
-            return cls(has_custom_call=False)
-        return cls.compile_callable(cmd_cls.__call__, owner=cmd_cls, allow_self_dc=True)
 
     def inactive_cli_names(
         self,
@@ -534,7 +286,7 @@ class CommandSpec:
         aliases (tuple[str, ...]): Alternative trigger names for the command.
         description (str): Full command description text for `--help`.
         help_text (str): Short one-line summary for parent subcommand tables.
-        docstring_spec (DocstringSpec): Cached docstring text and parameter definitions.
+        specs (tuple[ParameterSpec, ...]): Compiled ordered CLI parameter specifications.
         call_plan (CallPlan): Pre-built execution plan for calling `__call__`.
         scan_plan (ScanPlan): Pre-built CLI flag and positional argument scanner.
         sections (Mapping[str, str]): Merged documentation sections (`notes`, `tips`, `important`,
@@ -562,7 +314,7 @@ class CommandSpec:
     aliases: tuple[str, ...]
     description: str
     help_text: str
-    docstring_spec: DocstringSpec
+    specs: tuple[ParameterSpec, ...]
     call_plan: CallPlan
     scan_plan: ScanPlan
     sections: Mapping[str, str] = field(default_factory=dict)
@@ -613,19 +365,41 @@ class CommandSpec:
         Returns:
             Self: Compiled `CommandSpec` instance.
         """
-        doc_spec = DocstringParser.inspect(cmd_cls)
+        doc_desc, doc_help = DocstringParser.parse_description(cmd_cls)
+        doc_sections = DocstringParser.parse_sections(cmd_cls)
+        if DocstringParser.has_custom_call(cmd_cls):
+            self_dc = cmd_cls if dataclasses.is_dataclass(cmd_cls) else None
+            compiled = DocstringParser.compile_callable(
+                cmd_cls.__call__,
+                owner=cmd_cls,
+                doc_source=cmd_cls,
+                self_dc_cls=self_dc,
+            )
+            specs = compiled.specs
+            call_plan = CallPlan.from_compiled(compiled, has_custom_call=True)
+        elif dataclasses.is_dataclass(cmd_cls):
+            specs, self_binding = DocstringParser.compile_dataclass(cmd_cls)
+            call_plan = CallPlan(
+                has_custom_call=False,
+                self_dc_binding=self_binding,
+                consumed_names=self_binding.consumed_cli_names(),
+            )
+        else:
+            specs = ()
+            call_plan = CallPlan(has_custom_call=False)
+
         raw_name = str(cls.get_cmd_meta(cmd_cls, "name", "") or cmd_cls.__name__.lower())
         raw_aliases = tuple(cls.get_cmd_meta(cmd_cls, "aliases", ()) or ())
-        raw_desc = str(cls.get_cmd_meta(cmd_cls, "description", "") or doc_spec.description)
+        raw_desc = str(cls.get_cmd_meta(cmd_cls, "description", "") or doc_desc)
         raw_help = str(cls.get_cmd_meta(cmd_cls, "help_text", ""))
         if not raw_help:
-            if doc_spec.help_text and raw_desc == doc_spec.description:
-                raw_help = doc_spec.help_text
+            if doc_help and raw_desc == doc_desc:
+                raw_help = doc_help
             elif raw_desc:
                 raw_help = raw_desc.strip().split("\n", 1)[0]
 
         merged_sections = DocstringParser.merge_sections(
-            doc_spec.sections,
+            doc_sections,
             overrides=cls.get_cmd_meta(cmd_cls, "sections", None),
             examples=cls.get_cmd_meta(cmd_cls, "examples", None),
         )
@@ -635,8 +409,8 @@ class CommandSpec:
             aliases=raw_aliases,
             description=raw_desc,
             help_text=raw_help,
-            docstring_spec=doc_spec,
-            call_plan=CallPlan.compile(cmd_cls),
-            scan_plan=ScanPlan.compile(doc_spec.specs),
+            specs=specs,
+            call_plan=call_plan,
+            scan_plan=ScanPlan.compile(specs),
             sections=merged_sections,
         )

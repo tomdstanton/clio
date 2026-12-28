@@ -16,11 +16,12 @@ from clio.agent import AgentErrorSpec, AgentMessage, AgentResult, StreamIO
 from clio.arg import Arg, ParameterSpec
 from clio.cli import Cli, CliConfig, PackageMeta
 from clio.color import BoxStyle, Colors, Style
-from clio.command import Command, CommandGroup, DataclassCommand
-from clio.docstr import CompiledSpecs, DataclassTree, DocstringParser, DocstringSpec
+from clio.command import Command, CommandGroup, CompiledCommand
+from clio.docstr import CompiledSpecs, DataclassBinding, DocstringParser
 from clio.help import HelpFormatter
 from clio.parser import CliError, OptionBinding, ScanPlan, ScanResult
-from clio.plan import CallPlan, CommandSpec, DataclassBinding
+from clio.plan import CallPlan, CommandSpec
+from clio.progress import ProgressConfig
 from clio.runner import TargetSpec
 from clio.spinner import SpinnerConfig
 
@@ -160,7 +161,7 @@ class BenchmarkSuite:
             name="Cold CommandSpec Compilation",
             short_label="Cold CommandSpec Compile",
             category="Compile",
-            description="Single-pass cold introspection (annotations + `ScanPlan.compile` + `CallPlan.compile`).",
+            description="Single-pass cold introspection (annotations + `ScanPlan.compile` + `CallPlan.from_compiled`).",
             max_median_us=750.0,
         ),
         BenchmarkCase(
@@ -173,10 +174,10 @@ class BenchmarkSuite:
         ),
         BenchmarkCase(
             case_id="dataclass_binding_compile",
-            name="DataclassCommand Spec Compilation",
-            short_label="DataclassCommand Compile",
+            name="CompiledCommand Dataclass Compilation",
+            short_label="CompiledCommand Compile",
             category="Compile",
-            description="Wrap a `@dataclass(frozen=True, slots=True)` via `Command.from_dataclass()` with cached `DocstringSpec`.",
+            description="Wrap a `@dataclass(frozen=True, slots=True)` via `Command.from_dataclass()` into a `CompiledCommand`.",
             max_median_us=400.0,
         ),
         BenchmarkCase(
@@ -192,7 +193,7 @@ class BenchmarkSuite:
             name="ScanPlan Parse & CallPlan Dispatch",
             short_label="ScanPlan + CallPlan Run",
             category="Runtime",
-            description="End-to-end `cli.run([...])` native `ScanPlan.parse()` and fast-path `CallPlan.invoke()` dispatch.",
+            description="End-to-end `cli([...])` native `ScanPlan.parse()` and fast-path `CallPlan.invoke()` dispatch.",
             max_median_us=150.0,
         ),
         BenchmarkCase(
@@ -200,7 +201,7 @@ class BenchmarkSuite:
             name="Frozen @dataclass CLI Hydration",
             short_label="Frozen @dataclass Run",
             category="Runtime",
-            description="End-to-end `cli.run([...])` building a `@dataclass(frozen=True, slots=True)` command payload.",
+            description="End-to-end `cli([...])` building a `@dataclass(frozen=True, slots=True)` command payload.",
             max_median_us=150.0,
         ),
         BenchmarkCase(
@@ -208,7 +209,7 @@ class BenchmarkSuite:
             name="Recursive @dataclass Unpacking",
             short_label="Recursive @dataclass Run",
             category="Runtime",
-            description="End-to-end `cli.run([...])` building nested `@dataclass` parameters with auto-prefixing and optional `| None` activation.",
+            description="End-to-end `cli([...])` building nested `@dataclass` parameters with auto-prefixing and optional `| None` activation.",
             max_median_us=250.0,
         ),
         BenchmarkCase(
@@ -275,7 +276,7 @@ class BenchmarkSuite:
 
     @staticmethod
     def collect_architecture_footprints() -> tuple[ArchitectureFootprint, ...]:
-        """Audit all 21 core clio frozen slotted dataclasses for size and immutability."""
+        """Audit all 20 public clio frozen slotted dataclasses for size and immutability."""
         arg_meta = Arg(short="-w", help="Number of parallel rollout workers.", metavar="N")
         param_spec = ParameterSpec(
             name="workers",
@@ -285,24 +286,17 @@ class BenchmarkSuite:
             is_optional=True,
             arg_meta=arg_meta,
         )
-        doc_spec = DocstringSpec(
-            description="Deploy application services.",
-            help_text="Deploy application services.",
-            parameters={"workers": "Number of parallel rollout workers."},
-            specs=(param_spec,),
-        )
-        dc_tree = DataclassTree(param_name="config", dc_cls=BenchDeployConfig, field_map=(("host", "host"),))
-        compiled_specs = CompiledSpecs(specs=(param_spec,), kw_params=("workers",), dc_trees=(dc_tree,))
-        opt_binding = OptionBinding(spec=param_spec, implicit_bool=None)
-        scan_plan = ScanPlan.compile((param_spec,))
-        scan_result = ScanResult(values={"workers": 8})
-        help_fmt = HelpFormatter()
         dc_binding = DataclassBinding(
             param_name="config",
             dc_cls=BenchDeployConfig,
             field_map=(("host", "host"), ("port", "port"), ("tls", "tls")),
             is_positional_only=False,
         )
+        compiled_specs = CompiledSpecs(specs=(param_spec,), kw_params=("workers",), dc_bindings=(dc_binding,))
+        opt_binding = OptionBinding(spec=param_spec, implicit_bool=None)
+        scan_plan = ScanPlan.compile((param_spec,))
+        scan_result = ScanResult(values={"workers": 8})
+        help_fmt = HelpFormatter()
         call_plan = CallPlan(
             has_custom_call=True,
             is_async=False,
@@ -319,7 +313,7 @@ class BenchmarkSuite:
             aliases=(),
             description="Deploy application services.",
             help_text="Deploy application services.",
-            docstring_spec=doc_spec,
+            specs=(param_spec,),
             call_plan=call_plan,
             scan_plan=scan_plan,
         )
@@ -351,18 +345,21 @@ class BenchmarkSuite:
             (agent_res, "clio.agent", "Binary-first structured `--json` and `--dry-run` execution envelope"),
             (arg_meta, "clio.arg", "Declarative Annotated[T, Arg(...)] CLI flag, parser, and env metadata"),
             (param_spec, "clio.arg", "Introspected parameter type, default, Arg metadata, and coercion"),
-            (dc_tree, "clio.docstr", "Disambiguated recursive `@dataclass` blueprint with prefix/optional metadata"),
-            (compiled_specs, "clio.docstr", "Unified compiled parameter specs and unpacked `@dataclass` trees"),
-            (doc_spec, "clio.docstr", "Parsed docstring summary, body, and parameter map"),
+            (dc_binding, "clio.docstr", "Pre-computed recursive `@dataclass` field binding for CLI hydration"),
+            (compiled_specs, "clio.docstr", "Unified compiled parameter specs and unpacked `@dataclass` bindings"),
             (opt_binding, "clio.parser", "Flag-to-ParameterSpec binding entry in ScanPlan"),
             (scan_plan, "clio.parser", "Pre-compiled O(1) strict CLI token scanner"),
             (scan_result, "clio.parser", "Immutable scanned parameter dictionary and mode flags"),
             (help_fmt, "clio.help", "Zero-dependency ANSI usage and multi-section help renderer"),
-            (dc_binding, "clio.plan", "Pre-computed recursive @dataclass field binding for CLI hydration"),
             (call_plan, "clio.plan", "Pre-compiled sync/async dispatch plan replacing inspect.signature()"),
             (cmd_spec, "clio.plan", "Cached command specification (name, help, ScanPlan, CallPlan)"),
             (pkg_meta, "clio.cli", "Extracted PEP 621 package metadata from importlib.metadata"),
             (cli_cfg, "clio.cli", "Immutable root CLI configuration and behavior flags"),
+            (
+                ProgressConfig(),
+                "clio.progress",
+                "Bar glyphs, width, styles, and cadence settings for zero-thread Progress",
+            ),
             (SpinnerConfig(), "clio.spinner", "Visual glyph frames, timing interval, and Style for Spinner"),
             (
                 TargetSpec.parse("path/to/script.py:my_fn"),
@@ -465,7 +462,7 @@ class TestClioBenchmarks:
         BenchmarkSuite.run_case(benchmark, "cmd_init_warm", BenchDeployCommand)
 
     def test_dataclass_binding_compile(self, benchmark: Any) -> None:
-        def _run() -> DataclassCommand:
+        def _run() -> CompiledCommand:
             return Command.from_dataclass(BenchDeployConfig, name="config")
 
         BenchmarkSuite.run_case(benchmark, "dataclass_binding_compile", _run)
@@ -478,7 +475,7 @@ class TestClioBenchmarks:
         BenchmarkSuite.run_case(
             benchmark,
             "cli_run_dispatch",
-            lambda: runtime_cli.run(["deploy", "production", "-w", "8", "--force"]),
+            lambda: runtime_cli(["deploy", "production", "-w", "8", "--force"]),
         )
 
     def test_cli_run_dataclass(self, benchmark: Any) -> None:
@@ -486,7 +483,7 @@ class TestClioBenchmarks:
         BenchmarkSuite.run_case(
             benchmark,
             "cli_run_dataclass",
-            lambda: runtime_cli.run(["config", "api.internal", "-p", "9443", "--tls"]),
+            lambda: runtime_cli(["config", "api.internal", "-p", "9443", "--tls"]),
         )
 
     def test_recursive_dataclass_unpack(self, benchmark: Any) -> None:
@@ -494,7 +491,7 @@ class TestClioBenchmarks:
         BenchmarkSuite.run_case(
             benchmark,
             "recursive_dataclass_unpack",
-            lambda: sync_cli.run(["sync", "--src-host", "db1", "--dst-host", "db2", "--cert", "ca.pem"]),
+            lambda: sync_cli(["sync", "--src-host", "db1", "--dst-host", "db2", "--cert", "ca.pem"]),
         )
 
     def test_stream_io_json_encode(self, benchmark: Any) -> None:
@@ -541,7 +538,7 @@ class TestClioBenchmarks:
 
     def test_architecture_footprints(self) -> None:
         footprints = BenchmarkSuite.collect_architecture_footprints()
-        assert len(footprints) == 21
+        assert len(footprints) == 20
         for fp in footprints:
             assert fp.is_frozen and fp.has_slots, f"{fp.module_name}.{fp.struct_name} must be frozen & slotted"
 
@@ -619,4 +616,4 @@ class RunBenchmarks:
 
 
 if __name__ == "__main__":
-    Cli(prog="bench-clio", command=RunBenchmarks, enable_agent_flags=True).run()
+    Cli(prog="bench-clio", command=RunBenchmarks, enable_agent_flags=True)()

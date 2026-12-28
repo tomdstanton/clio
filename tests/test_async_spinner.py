@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import pytest
@@ -17,7 +18,7 @@ from clio.parser import CliError
 from clio.spinner import Spinner, SpinnerConfig
 
 
-def test_async_commands_run_and_run_async(capsys: pytest.CaptureFixture[str]) -> None:
+def test_async_commands_and_event_loop_aware_call(capsys: pytest.CaptureFixture[str]) -> None:
     class SyncLeaf(Command):
         """Sync command for parity checks."""
 
@@ -59,39 +60,105 @@ def test_async_commands_run_and_run_async(capsys: pytest.CaptureFixture[str]) ->
 
     cli = Cli(prog="asynctool", commands=[AsyncFetchCommand, AsyncJobSpec, SyncLeaf], enable_agent_flags=True)
 
-    assert cli.run(["fetch", "a", "b"]) == ["A", "B"]
-    assert cli.run(["job", "payload"]) == "done:payload"
+    assert cli(["fetch", "a", "b"]) == ["A", "B"]
+    assert cli(["job", "payload"]) == "done:payload"
 
-    ok_env = cli.run(["fetch", "x", "--json"])
+    ok_env = cli(["fetch", "x", "--json"])
     assert isinstance(ok_env, AgentResult) and ok_env.result == ["X"]
     capsys.readouterr()
 
     with pytest.raises(SystemExit) as exc_info:
-        cli.run(["fetch", "x", "--fail", "--json"])
+        cli(["fetch", "x", "--fail", "--json"])
     assert exc_info.value.code == 17
     assert json.loads(capsys.readouterr().out)["error"]["message"] == "Async fetch failed"
 
     async def _exercise_async_apis() -> None:
-        assert await cli.run_async(["sync", "in-async"]) == "sync:in-async"
-        assert await cli.run_async(["fetch", "p", "q"]) == ["P", "Q"]
+        assert await cli(["sync", "in-async"]) == "sync:in-async"
+        assert await cli(["fetch", "p", "q"]) == ["P", "Q"]
 
-        dr = await cli.run_async(["sync", "dry", "--dry-run"])
+        dr = await cli(["sync", "dry", "--dry-run"])
         assert isinstance(dr, AgentResult) and dr.dry_run is True
 
-        r2 = await cli.run_async(["fetch", "z", "--json"])
+        r2 = await cli(["fetch", "z", "--json"])
         assert isinstance(r2, AgentResult) and r2.result == ["Z"]
 
-        assert await AsyncFetchCommand.run_async(["solo"]) == ["SOLO"]
+        assert await Cli(command=AsyncFetchCommand)(["solo"]) == ["SOLO"]
 
         with pytest.raises(SystemExit) as e1:
-            await cli.run_async(["fetch", "k", "--fail", "--code", "11", "--json"])
+            await cli(["fetch", "k", "--fail", "--code", "11", "--json"])
         assert e1.value.code == 11
 
         with pytest.raises(SystemExit) as e2:
-            await cli.run_async(["fetch", "k", "--fail", "--code", "12"])
+            await cli(["fetch", "k", "--fail", "--code", "12"])
         assert e2.value.code == 12
 
     asyncio.run(_exercise_async_apis())
+    capsys.readouterr()
+
+
+def test_cli_callable_protocol_and_entrypoint_return_normalization(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def emit_dict() -> dict[str, int]:
+        return {"rows": 3}
+
+    def emit_bool() -> bool:
+        return True
+
+    def emit_code() -> int:
+        return 7
+
+    async def emit_async_dict() -> dict[str, str]:
+        await asyncio.sleep(0)
+        return {"status": "ok"}
+
+    async def emit_async_code() -> int:
+        await asyncio.sleep(0)
+        return 9
+
+    cli = Cli(
+        prog="entry",
+        commands=[emit_dict, emit_bool, emit_code, emit_async_dict, emit_async_code],
+        enable_agent_flags=True,
+    )
+    assert isinstance(cli, Callable) and issubclass(Cli, Callable)
+
+    # Explicit args=[...] preserves raw return values unchanged
+    assert cli(["emit-dict"]) == {"rows": 3}
+    assert cli(["emit-bool"]) is True
+    assert cli(["emit-code"]) == 7
+    assert isinstance(cli(["emit-dict", "--dry-run"]), AgentResult)
+    assert isinstance(cli(["emit-dict", "--json"]), AgentResult)
+    capsys.readouterr()
+
+    # args=None ([project.scripts] / sys.exit(cli())) normalizes non-int returns (including bool) to None
+    for argv, expected in (
+        (["entry", "emit-dict"], None),
+        (["entry", "emit-bool"], None),
+        (["entry", "emit-code"], 7),
+        (["entry", "emit-dict", "--dry-run"], None),
+        (["entry", "emit-dict", "--json"], None),
+        (["entry", "emit-async-dict"], None),
+        (["entry", "emit-async-code"], 9),
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        assert cli() == expected
+    capsys.readouterr()
+
+    # Inside a running event loop, args=None normalizes identically through _invoke_async
+    async def _check_async_entrypoint() -> None:
+        for argv, expected in (
+            (["entry", "emit-async-dict"], None),
+            (["entry", "emit-bool"], None),
+            (["entry", "emit-async-code"], 9),
+            (["entry", "emit-dict", "--dry-run"], None),
+            (["entry", "emit-dict", "--json"], None),
+        ):
+            monkeypatch.setattr(sys, "argv", argv)
+            assert await cli() == expected
+
+    asyncio.run(_check_async_entrypoint())
     capsys.readouterr()
 
 
@@ -174,7 +241,7 @@ def test_spinner_sync_async_tty_agent_json_and_decorator(
     assert spin_specs[0].docstring == "Target artifact name."
 
     spin_cli = Cli(prog="spintool", commands=[SpinCommand], enable_agent_flags=True)
-    json_res = spin_cli.run(["spin", "wheel.whl", "--json"])
+    json_res = spin_cli(["spin", "wheel.whl", "--json"])
     assert isinstance(json_res, AgentResult) and json_res.ok is True and json_res.result == "wheel.whl"
     msg_texts = [m.text for m in json_res.messages]
     assert "Uploaded wheel.whl" in msg_texts and "Building target" in msg_texts

@@ -69,7 +69,9 @@ def test_docstring_parser_google_and_numpy_mro_extraction() -> None:
     assert params["threads"] == "Overridden thread count description."
     assert params["batch_size"] == "Number of items per batch."
 
-    specs = DocstringParser.get_parameter_specs(DerivedWorker)
+    specs = DocstringParser.compile_callable(
+        DerivedWorker.__init__, owner=DerivedWorker, doc_source=DerivedWorker
+    ).specs
     assert [s.name for s in specs] == ["source", "threads", "batch_size"]
     assert specs[0].is_optional is False and specs[1].default == 8 and specs[1].is_optional is True
 
@@ -155,9 +157,9 @@ def test_pep649_lazy_annotate_and_pep695_aliases(monkeypatch: pytest.MonkeyPatch
     lazy_cli = Cli(prog="lazytool", commands=[TrackedCmd, SafeCmd])
     assert annotate_evals == 0
     assert "Command whose PEP 649 __annotate__ tracks evaluation count." in _reflow(lazy_cli.format_help())
-    assert lazy_cli.run(["safe", "--count", "4"]) == 8 and annotate_evals == 0
-    assert lazy_cli.run(["tracked", "10"]) == 11 and annotate_evals == 1
-    assert lazy_cli.run(["tr", "20"]) == 21 and annotate_evals == 1
+    assert lazy_cli(["safe", "--count", "4"]) == 8 and annotate_evals == 0
+    assert lazy_cli(["tracked", "10"]) == 11 and annotate_evals == 1
+    assert lazy_cli(["tr", "20"]) == 21 and annotate_evals == 1
 
     captured: dict[str, Any] = {}
     type OptionalPair[T] = tuple[T, T] | None
@@ -204,7 +206,7 @@ def test_pep649_lazy_annotate_and_pep695_aliases(monkeypatch: pytest.MonkeyPatch
         HIGH = "high"
 
     cli = Cli(prog="srv", commands=[PipelineCmd])
-    cli.run(
+    cli(
         [
             "pipe",
             "--fmt",
@@ -232,7 +234,7 @@ def test_pep649_lazy_annotate_and_pep695_aliases(monkeypatch: pytest.MonkeyPatch
         "token": "secret-token-42",
         "context": None,
     }
-    cli.run(["pipe", "0.0.0.0", "-w=32", "-k", "override"])
+    cli(["pipe", "0.0.0.0", "-w=32", "-k", "override"])
     assert captured["host"] == "0.0.0.0" and captured["workers"] == 32 and captured["token"] == "override"
     pipe_props = cli.to_json_schema()["commands"]["pipe"]["properties"]
     assert pipe_props["fmt"]["enum"] == ["json", "tsv", "parquet"]
@@ -288,13 +290,13 @@ def test_arg_parser_and_smart_dataclass_flattening() -> None:
         """Exercise Arg(parser=...) bypassing flattening and default_instance preservation."""
         return (pt, box.matrix.rows, cfg.lr)
 
-    specs = DocstringParser.get_parameter_specs(run_custom)
+    specs = DocstringParser.compile_callable(run_custom).specs
     assert [s.name for s in specs] == ["pt", "box", "lr"]
     assert specs[2].default == 0.25
 
     app = Cli(prog="custom", command=run_custom)
-    assert app.run(["3:4", "5"]) == (PairPoint(3, 4), 5, 0.25)
-    assert app.run(["1:2", "9", "--lr", "0.5"]) == (PairPoint(1, 2), 9, 0.5)
+    assert app(["3:4", "5"]) == (PairPoint(3, 4), 5, 0.25)
+    assert app(["1:2", "9", "--lr", "0.5"]) == (PairPoint(1, 2), 9, 0.5)
 
 
 def test_block_tty_arg_merge_schema_and_optional_dash_positionals() -> None:
@@ -317,12 +319,12 @@ def test_block_tty_arg_merge_schema_and_optional_dash_positionals() -> None:
     search_schema = compact_cli.to_json_schema()["commands"]["search"]["properties"]["inputs"]
     assert search_schema["type"] == "array" and search_schema["x-clio-block-tty"] == "stdin"
 
-    assert compact_cli.run(["compact"]) == Path("-")
-    assert compact_cli.run(["compact", "-"]) == Path("-")
-    assert compact_cli.run(["compact", "in.bacz"]) == Path("in.bacz")
-    assert compact_cli.run(["search", "db.bacz"]) == (Path("db.bacz"), (Path("-"),))
-    assert compact_cli.run(["search", "db.bacz", "-"]) == (Path("db.bacz"), (Path("-"),))
-    assert compact_cli.run(["search", "db.bacz", "a.bacz", "b.bacz"]) == (
+    assert compact_cli(["compact"]) == Path("-")
+    assert compact_cli(["compact", "-"]) == Path("-")
+    assert compact_cli(["compact", "in.bacz"]) == Path("in.bacz")
+    assert compact_cli(["search", "db.bacz"]) == (Path("db.bacz"), (Path("-"),))
+    assert compact_cli(["search", "db.bacz", "-"]) == (Path("db.bacz"), (Path("-"),))
+    assert compact_cli(["search", "db.bacz", "a.bacz", "b.bacz"]) == (
         Path("db.bacz"),
         (Path("a.bacz"), Path("b.bacz")),
     )

@@ -12,7 +12,7 @@ import types
 from collections.abc import Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import IO, Any, ClassVar, Literal, Self, TextIO, final
+from typing import IO, Any, ClassVar, Literal, Never, Self, TextIO, final
 
 from clio.color import Colors
 
@@ -177,34 +177,19 @@ class AgentResult:
         match value:
             case None | bool():
                 return value
-            case enum.Enum():
-                return cls.serialize(value.value)
-            case int() | float() | str():
+            case int() if type(value) is int:
                 return value
-            case os.PathLike():
-                return os.fspath(value)
-            case numbers.Integral():
-                return int(value)
-            case numbers.Real():
-                return float(value)
-            case _ if not isinstance(value, type) and callable(getattr(value, "to_dict", None)):
-                return cls.serialize(value.to_dict())
-            case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
-                return {f.name: cls.serialize(getattr(value, f.name)) for f in dataclasses.fields(value)}
+            case float() if type(value) is float:
+                return value
+            case str() if type(value) is str:
+                return value
             case Mapping():
                 return {str(k): cls.serialize(v) for k, v in value.items()}
             case list() | tuple() | set() | frozenset():
                 return [cls.serialize(item) for item in value]
-            case bytes() | bytearray() | memoryview():
-                raw = bytes(value)
-                try:
-                    return raw.decode()
-                except UnicodeDecodeError:
-                    return base64.b64encode(raw).decode("ascii")
-            case _ if not isinstance(value, type) and callable(getattr(value, "tolist", None)):
-                return cls.serialize(value.tolist())
             case _:
-                return str(value)
+                converted = cls._json_default(value)
+                return converted if type(converted) is str else cls.serialize(converted)
 
     @staticmethod
     def _json_default(value: Any) -> Any:
@@ -256,18 +241,7 @@ class AgentResult:
         Returns:
             dict[str, Any]: Standardized envelope dictionary.
         """
-        payload: dict[str, Any] = {
-            "ok": self.ok,
-            "command": self.command,
-        }
-        if self.dry_run:
-            payload["dry_run"] = True
-            payload["arguments"] = self.serialize(dict(self.arguments or {}))
-        else:
-            payload["result"] = self.serialize(self.result)
-        payload["messages"] = [m.to_dict() for m in self.messages]
-        payload["error"] = self.error.to_dict() if self.error is not None else None
-        return payload
+        return self.serialize(self._raw_envelope())
 
     def to_json(self, *, indent: int | None = None) -> bytes:
         r"""Serialize the execution envelope into UTF-8 JSON bytes ending in `b"\n"`.
@@ -306,7 +280,7 @@ class StreamIO:
         default=AgentResult._json_default,
     )
 
-    def __init__(self) -> None:
+    def __new__(cls, *_args: object, **_kwargs: object) -> Never:
         r"""Prevent instantiation of static namespace class.
 
         Raises:
@@ -390,6 +364,30 @@ class StreamIO:
             case _:
                 target = stream
         return bool(hasattr(target, "isatty") and target.isatty())
+
+    @classmethod
+    def is_interactive(
+        cls,
+        stream: IO[Any] | StdStreamName | None = "stderr",
+        *,
+        agent_mode: bool | None = None,
+    ) -> bool:
+        r"""Return `True` when `stream` is an interactive TTY outside `--json` capture, `CLIO_AGENT`, and `TERM=dumb`.
+
+        Args:
+            stream (IO[Any] | StdStreamName | None): Target stream object or standard stream name
+                (defaults to `"stderr"`).
+            agent_mode (bool | None): Override `CLIO_AGENT` detection when provided.
+
+        Returns:
+            bool: `True` when interactive terminal widgets (spinners, progress bars) should animate.
+        """
+        if AgentResult.is_capturing():
+            return False
+        eff_agent = AgentResult.detect_agent_mode() if agent_mode is None else agent_mode
+        if eff_agent or os.environ.get("TERM") == "dumb":
+            return False
+        return cls.is_tty(stream)
 
     @classmethod
     def write(

@@ -107,14 +107,14 @@ def test_clio_agent_env_mode_concise_errors_and_no_spinners(
     assert cli.agent_mode is True
 
     with pytest.raises(SystemExit) as exc_info:
-        cli.run(["work", "--coun", "5"])
+        cli(["work", "--coun", "5"])
     assert exc_info.value.code == 2
     stderr = capsys.readouterr().err
     assert "Did you mean '--count'?" in stderr
     assert "Run 'agenttool work --help' for full help." in stderr
     assert "🌎 Global options" not in stderr
 
-    cli.run(["-V", "work", "--count", "3"])
+    cli(["-V", "work", "--count", "3"])
     stderr_progress = capsys.readouterr().err
     assert stderr_progress == ""
 
@@ -157,13 +157,13 @@ def test_opt_in_agent_flags_json_dry_run_and_introspection(
 
     cli = Cli(prog="builder", version="1.0.0", commands=[BuildCommand], enable_agent_flags=True)
 
-    dry_res = cli.run(["build", "dist/app.whl", "--replicas", "4", "--dry-run"])
+    dry_res = cli(["build", "dist/app.whl", "--replicas", "4", "--dry-run"])
     assert isinstance(dry_res, AgentResult) and dry_res.ok is True and dry_res.dry_run is True
     assert executed == []
     dry_payload = json.loads(capsys.readouterr().out)
     assert dry_payload["arguments"] == {"target": "dist/app.whl", "mode": "fast", "replicas": 4, "fail": False}
 
-    ok_res = cli.run(["-V", "build", "dist/app.whl", "--replicas", "3", "--json"])
+    ok_res = cli(["-V", "build", "dist/app.whl", "--replicas", "3", "--json"])
     assert isinstance(ok_res, AgentResult) and len(executed) == 1
     ok_payload = json.loads(capsys.readouterr().out)
     assert ok_payload["ok"] is True and ok_payload["command"] == "build"
@@ -178,17 +178,17 @@ def test_opt_in_agent_flags_json_dry_run_and_introspection(
     assert err_spec.to_dict() == {"message": "bad", "exit_code": 2, "usage": "usage: x", "suggestions": ["--y"]}
 
     with pytest.raises(SystemExit) as fail_exc:
-        cli.run(["build", "dist/app.whl", "--fail", "--json"])
+        cli(["build", "dist/app.whl", "--fail", "--json"])
     assert fail_exc.value.code == 9
     assert json.loads(capsys.readouterr().out)["error"] == {"message": "Build failed cleanly", "exit_code": 9}
 
     with pytest.raises(SystemExit) as flag_exc:
-        cli.run(["build", "dist/app.whl", "--mod", "fast", "--json"])
+        cli(["build", "dist/app.whl", "--mod", "fast", "--json"])
     assert flag_exc.value.code == 2
     assert "--mode" in json.loads(capsys.readouterr().out)["error"]["suggestions"]
 
     with pytest.raises(SystemExit) as choice_exc:
-        cli.run(["build", "dist/app.whl", "--mode", "fas", "--json"])
+        cli(["build", "dist/app.whl", "--mode", "fas", "--json"])
     assert choice_exc.value.code == 2
     assert "fast" in json.loads(capsys.readouterr().out)["error"]["suggestions"]
 
@@ -201,7 +201,7 @@ def test_opt_in_agent_flags_json_dry_run_and_introspection(
         (["build", "--skill"], "name: builder-build"),
     ):
         with pytest.raises(SystemExit) as e_exc:
-            cli.run(eager)
+            cli(eager)
         assert e_exc.value.code == 0 and expected in capsys.readouterr().out
 
 
@@ -326,13 +326,13 @@ def test_binary_stream_io_and_output_capture(
             return {"note": "café"}
 
     cli = Cli(prog="biotool", commands=[MixedIoCmd], enable_agent_flags=True)
-    res = cli.run(["tsv", "--json"])
+    res = cli(["tsv", "--json"])
     out_bytes = capsysbinary.readouterr().out
     assert out_bytes.endswith(b"\n") and b'"note":"caf\xc3\xa9"' in out_bytes
     assert isinstance(res, AgentResult) and res.ok is True
     assert [(m.level, m.text) for m in res.messages] == [("stdout", "text-line\n\tcol2\nval1\t"), ("stderr", "bin-err")]
 
-    bin_res = cli.run(["tsv", "--raw-bin", "--json"])
+    bin_res = cli(["tsv", "--raw-bin", "--json"])
     bin_out = capsysbinary.readouterr().out
     assert isinstance(bin_res, AgentResult) and bin_res.ok is True
     assert json.loads(bin_out)["messages"] == [

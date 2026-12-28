@@ -5,6 +5,7 @@ from typing import Any, ClassVar, Literal, Self
 
 from clio.arg import ParameterSpec
 from clio.color import Colors
+from clio.parser import ScanPlan
 
 type TableAlign = Literal["left", "center", "right"]
 
@@ -35,13 +36,6 @@ class MarkdownWriter:
         "center": ":---:",
         "right": "---:",
     }
-    _AGENT_GLOBAL_SPECS: ClassVar[tuple[tuple[str, str], ...]] = (
-        ("--json", "Emit structured JSON execution envelope"),
-        ("--dry-run", "Validate arguments and inspect resolved CallPlan without executing"),
-        ("--schema", "Print JSON Schema specification and exit"),
-        ("--help-md", "Print Markdown reference documentation and exit"),
-        ("--skill", "Print Agent SKILL.md specification and exit"),
-    )
     _ADMONITION_SECTIONS: ClassVar[tuple[tuple[str, str, str], ...]] = (
         ("notes", "note", "Notes"),
         ("tips", "tip", "Tips"),
@@ -174,14 +168,15 @@ class MarkdownWriter:
         """
         skip = shadowed or {}
         rows: list[tuple[str, str, str, str]] = []
-        if "-h" not in skip and "--help" not in skip:
-            rows.append(("`-h`, `--help`", "`bool`", "`False`", "Show this help message and exit"))
-        if "-V" not in skip and "--verbose" not in skip:
-            rows.append(("`-V`, `--verbose`", "`bool`", "`False`", "Enable verbose output/progress"))
-        if version is not None and "-v" not in skip and "--version" not in skip:
-            rows.append(("`-v`, `--version`", "`str`", "`None`", "Show program's version number and exit"))
+        for flags, desc in ScanPlan.GLOBAL_FLAG_SPECS:
+            if all(flag not in skip for flag in flags):
+                rows.append((", ".join(f"`{flag}`" for flag in flags), "`bool`", "`False`", desc))
+        if version is not None:
+            ver_flags, ver_desc = ScanPlan.VERSION_FLAG_SPEC
+            if all(flag not in skip for flag in ver_flags):
+                rows.append((", ".join(f"`{flag}`" for flag in ver_flags), "`str`", "`None`", ver_desc))
         if enable_agent_flags:
-            for flag, desc in cls._AGENT_GLOBAL_SPECS:
+            for flag, desc in ScanPlan.AGENT_FLAG_SPECS:
                 if flag not in skip:
                     rows.append((f"`{flag}`", "`bool`", "`False`", desc))
         return rows

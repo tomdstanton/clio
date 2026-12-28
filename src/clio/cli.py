@@ -166,7 +166,7 @@ class PackageMeta:
         return f"{title}\n{plain_lines}"
 
     @classmethod
-    def emit(cls, package: str, *, version: str = "0.1.0", summary: str = "") -> dict[str, Any]:
+    def emit(cls, package: str, *, version: str = "", summary: str = "") -> dict[str, Any]:
         r"""Display package metadata in interactive runs and return it as a dictionary.
 
         Suppresses direct printing when `--json` capture is active so callers can return the
@@ -273,7 +273,7 @@ class Cli:
 
 
         cli = Cli(prog="greet", command=greet)
-        cli.run(["Ada", "--excited"])
+        cli(["Ada", "--excited"])
         ```
 
         Multi-command CLI with automation flags enabled:
@@ -291,9 +291,24 @@ class Cli:
 
 
         cli = Cli(prog="dev", commands=[build, test], enable_agent_flags=True)
-        cli.run(["build", "--release"])
+        cli(["build", "--release"])
         ```
     """
+
+    __slots__ = (
+        "_agent_mode_override",
+        "_cli_doc_sections",
+        "_entries",
+        "_examples_override",
+        "_open_handles",
+        "_root_entry",
+        "_route_map",
+        "_sections_override",
+        "catch_exceptions",
+        "config",
+        "prog",
+        "verbose",
+    )
 
     @staticmethod
     def has_unquoted_json_flag(tokens: Sequence[str], *, enabled: bool) -> bool:
@@ -314,16 +329,6 @@ class Cli:
             if tok == "--json":
                 return True
         return False
-
-    @staticmethod
-    def _builtin_pool(*, has_version: bool, enable_agent_flags: bool) -> tuple[str, ...]:
-        r"""Return built-in global/agent flags valid at a non-leaf routing level."""
-        flags: list[str] = ["-h", "--help", "-V", "--verbose"]
-        if has_version:
-            flags.extend(("-v", "--version"))
-        if enable_agent_flags:
-            flags.extend(("--json", "--dry-run", "--schema", "--help-md", "--skill"))
-        return tuple(flags)
 
     def _infer_package(self, prog: str | None) -> str | None:
         r"""Infer installed package name from explicit `prog`, subclass module, or caller frame."""
@@ -443,7 +448,7 @@ class Cli:
         self.catch_exceptions: tuple[type[Exception], ...] = self.config.catch_exceptions
 
         if cmd_list:
-            self.add_commands(*cmd_list)
+            self.add_command(*cmd_list)
 
     @property
     def agent_mode(self) -> bool:
@@ -462,25 +467,12 @@ class Cli:
         r"""All registered top-level subcommands in registration order."""
         return tuple(entry.resolve(self) for entry in self._entries)
 
-    @classmethod
-    def from_package(cls, package: str, **kwargs: Any) -> Self:
-        r"""Create a [`Cli`][clio.cli.Cli] pre-filled with name, summary, and version from an installed package.
+    def add_command(self, *commands: CommandTarget) -> Self:
+        r"""Register one or more top-level subcommands without inspecting them until invoked.
 
         Args:
-            package (str): Installed distribution or import name.
-            **kwargs (Any): Additional keyword arguments forwarded to [`Cli.__init__`][clio.cli.Cli].
-
-        Returns:
-            Self: Configured CLI application instance.
-        """
-        return cls(package=package, **kwargs)
-
-    def add_command(self, command: CommandTarget) -> Self:
-        r"""Register a top-level subcommand without inspecting its parameters until it is invoked.
-
-        Args:
-            command (CommandTarget): Function, callable `@dataclass`, static namespace class,
-                [`Command`][clio.command.Command], or [`CommandGroup`][clio.command.CommandGroup].
+            *commands (CommandTarget): Functions, callable `@dataclass`es, static namespace classes,
+                [`Command`][clio.command.Command] subclasses, or [`CommandGroup`][clio.command.CommandGroup]s.
 
         Returns:
             Self: This `Cli` instance so calls can be chained.
@@ -490,24 +482,12 @@ class Cli:
         """
         if self._root_entry is not None:
             raise ValueError("Cannot add subcommands to a single-command Cli(command=...) instance.")
-        entry = _LazyCommandEntry(command)
-        self._entries.append(entry)
-        self._route_map[entry.name] = entry
-        for alias in entry.aliases:
-            self._route_map[alias] = entry
-        return self
-
-    def add_commands(self, *commands: CommandTarget) -> Self:
-        r"""Register multiple top-level subcommands in one call.
-
-        Args:
-            *commands (CommandTarget): Subcommands to register.
-
-        Returns:
-            Self: This `Cli` instance so calls can be chained.
-        """
         for command in commands:
-            self.add_command(command)
+            entry = _LazyCommandEntry(command)
+            self._entries.append(entry)
+            self._route_map[entry.name] = entry
+            for alias in entry.aliases:
+                self._route_map[alias] = entry
         return self
 
     def spinner(
@@ -762,57 +742,24 @@ class Cli:
         prog_prefix: str,
         is_single_root: bool,
         messages: Sequence[AgentMessage] = (),
-    ) -> None:
+    ) -> Never:
         r"""Format a `ParseError` according to `--json`, `CLIO_AGENT=1`, or interactive TTY mode and exit(2)."""
-        if json_requested:
-            err_result = AgentResult(
-                ok=False,
-                command=err.command_path or self.prog,
-                messages=tuple(messages),
-                error=AgentErrorSpec(
-                    message=Colors.strip_ansi(str(err)).strip(),
-                    exit_code=err.exit_code,
-                    usage=err.usage or None,
-                    suggestions=err.suggestions,
-                ),
-            )
-            StreamIO.write_json(err_result)
-            sys.exit(err.exit_code)
-
         cmd_path_str = err.command_path or self.prog
-        if self.agent_mode:
-            display_msg = str(err)
-            if err.suggestions:
-                display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
-            usage_line = err.usage or Colors.strip_ansi(self.format_usage()).strip()
-            hint_line = f"    Run '{cmd_path_str} --help' for full help."
-            StreamIO.write_err(f"{usage_line}\n{Colors.error('❌ Error:')} {display_msg}\n{hint_line}")
-            sys.exit(err.exit_code)
-
-        with Colors.for_stream("stderr"):
-            styled_usage = (
-                self.format_usage().rstrip("\n")
-                if (target_cmd is None or is_single_root)
-                else target_cmd.format_usage(prog_prefix=prog_prefix).rstrip("\n")
-            )
-            fmt = self.config.formatter
-            hint_text = Colors.muted(f"Try '{cmd_path_str} --help' for help.")
-            if fmt.should_box(agent_mode=False):
-                error_panel = fmt.format_error_box(str(err), suggestions=err.suggestions)
-                StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{error_panel}")
-                sys.exit(err.exit_code)
-
-            display_msg = str(err)
-            if err.suggestions:
-                display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
-            StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{Colors.error('❌ Error:')} {display_msg}")
-        sys.exit(err.exit_code)
-
-    _AGENT_EAGER_MAP: ClassVar[Mapping[str, EagerAction]] = {
-        "--schema": "schema",
-        "--help-md": "help_md",
-        "--skill": "skill",
-    }
+        plain_usage = err.usage or Colors.strip_ansi(self.format_usage()).strip()
+        self.config.formatter.emit_error(
+            err,
+            command_label=cmd_path_str,
+            plain_usage=plain_usage,
+            styled_usage=(
+                self.format_usage
+                if target_cmd is None or is_single_root
+                else (lambda cmd=target_cmd: cmd.format_usage(prog_prefix=prog_prefix))
+            ),
+            help_cmd=cmd_path_str,
+            json_requested=json_requested,
+            agent_mode=self.agent_mode,
+            messages=messages,
+        )
 
     def _consume_routing_flag(
         self,
@@ -832,7 +779,7 @@ class Cli:
         elif allow_version and tok in ("-v", "--version"):
             action = "version"
         elif allow_agent:
-            action = self._AGENT_EAGER_MAP.get(tok)
+            action = ScanPlan.AGENT_EAGER_ACTIONS.get(tok)
         if action is not None:
             self._emit_eager_action(
                 action,
@@ -853,7 +800,7 @@ class Cli:
 
     def _raise_unknown_routing_flag(self, tok: str, *, allow_version: bool, usage: str, command_path: str) -> None:
         r"""Raise a `ParseError` with fuzzy suggestions for an unrecognized routing-level flag."""
-        pool = self._builtin_pool(has_version=allow_version, enable_agent_flags=self.config.enable_agent_flags)
+        pool = ScanPlan.builtin_flags(allow_version=allow_version, enable_agent_flags=self.config.enable_agent_flags)
         raise ParseError(
             f"unrecognized arguments: {tok}",
             usage=usage,
@@ -1078,7 +1025,7 @@ class Cli:
 
     def _handle_runtime_parse_error(
         self, err: ParseError, prepared: _PreparedExecution, messages: Sequence[AgentMessage] = ()
-    ) -> None:
+    ) -> Never:
         cmd_path = err.command_path or (prepared.cmd_label if prepared.is_json else prepared.prog_path)
         norm = ParseError(
             str(err), usage=err.usage or prepared.leaf_usage, suggestions=err.suggestions, command_path=cmd_path
@@ -1092,17 +1039,23 @@ class Cli:
             messages=messages,
         )
 
+    def _finish_invoke_error(self, exc: Exception, prepared: _PreparedExecution) -> Never:
+        r"""Route a caught runtime `ParseError` or domain exception to a clean CLI exit."""
+        if isinstance(exc, ParseError):
+            self._handle_runtime_parse_error(exc, prepared)
+        self.exit(str(exc), code=getattr(exc, "exit_code", 1))
+        raise AssertionError("unreachable") from exc  # pragma: no cover
+
     def _finish_json_run(
         self,
         prepared: _PreparedExecution,
         ret: Any,
         messages: Sequence[AgentMessage],
-        caught_parse: ParseError | None,
         caught_exc: Exception | None,
     ) -> AgentResult:
         r"""Route post-capture parse errors or finalize the `--json` execution envelope."""
-        if caught_parse is not None:
-            self._handle_runtime_parse_error(caught_parse, prepared, messages)
+        if isinstance(caught_exc, ParseError):
+            self._handle_runtime_parse_error(caught_exc, prepared, messages)
         if caught_exc is not None:
             exit_code = getattr(caught_exc, "exit_code", 1)
             err_env = AgentResult(
@@ -1132,17 +1085,109 @@ class Cli:
                 pass
         sys.exit(141)
 
-    def run(self, args: Sequence[str] | None = None) -> Any:
+    @staticmethod
+    def _normalize_return(ret: Any, *, entrypoint: bool) -> Any:
+        r"""Normalize return values for PEP 621 `[project.scripts]` (`sys.exit(cli())`) safety."""
+        if not entrypoint:
+            return ret
+        return ret if type(ret) is int else None
+
+    def _invoke_sync(self, args: Sequence[str] | None) -> Any:
+        r"""Parse arguments and execute the matched command synchronously (or via `asyncio.run`)."""
+        entrypoint = args is None
+        try:
+            prepared = self._prepare_execution(args)
+            if not isinstance(prepared, _PreparedExecution):
+                return self._normalize_return(prepared, entrypoint=entrypoint)
+
+            if prepared.is_json:
+                caught_exc: Exception | None = None
+                ret: Any = None
+                with _OutputCaptureContext() as cap:
+                    try:
+                        ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
+                        if inspect.iscoroutine(ret):
+                            ret = asyncio.run(ret)
+                    except BrokenPipeError:
+                        raise
+                    except self.catch_exceptions as exc:
+                        caught_exc = exc
+                return self._normalize_return(
+                    self._finish_json_run(prepared, ret, cap.messages, caught_exc),
+                    entrypoint=entrypoint,
+                )
+
+            try:
+                ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
+                result = asyncio.run(ret) if inspect.iscoroutine(ret) else ret
+                return self._normalize_return(result, entrypoint=entrypoint)
+            except BrokenPipeError:
+                raise
+            except self.catch_exceptions as exc:
+                self._finish_invoke_error(exc, prepared)
+        except BrokenPipeError:
+            self._exit_broken_pipe()
+
+    async def _invoke_async(self, args: Sequence[str] | None) -> Any:
+        r"""Parse arguments and await the matched command on the active event loop."""
+        entrypoint = args is None
+        try:
+            prepared = self._prepare_execution(args)
+            if not isinstance(prepared, _PreparedExecution):
+                return self._normalize_return(prepared, entrypoint=entrypoint)
+
+            if prepared.is_json:
+                caught_exc: Exception | None = None
+                ret: Any = None
+                with _OutputCaptureContext() as cap:
+                    try:
+                        ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
+                        if inspect.iscoroutine(ret):
+                            ret = await ret
+                    except BrokenPipeError:
+                        raise
+                    except self.catch_exceptions as exc:
+                        caught_exc = exc
+                return self._normalize_return(
+                    self._finish_json_run(prepared, ret, cap.messages, caught_exc),
+                    entrypoint=entrypoint,
+                )
+
+            try:
+                ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
+                result = await ret if inspect.iscoroutine(ret) else ret
+                return self._normalize_return(result, entrypoint=entrypoint)
+            except BrokenPipeError:
+                raise
+            except self.catch_exceptions as exc:
+                self._finish_invoke_error(exc, prepared)
+        except BrokenPipeError:
+            self._exit_broken_pipe()
+
+    def __call__(self, args: Sequence[str] | None = None) -> Any:
         r"""Parse command-line arguments and execute the matched command.
 
-        Automatically runs `async def` command handlers with `asyncio.run()`.
+        Automatically adapts to the caller's execution context:
+
+        - Outside a running `asyncio` event loop, runs synchronously (and executes `async def`
+          command handlers with `asyncio.run()`).
+        - Inside a running `asyncio` event loop, returns a coroutine so `await cli(...)` awaits
+          both synchronous and `async def` commands cleanly without nested-loop errors.
+
+        When called with `args=None` (such as from a `[project.scripts]` console entry point
+        that passes the return value to `sys.exit(...)`), non-`int` return values (including
+        `bool`, `dict`, `@dataclass`, and [`AgentResult`][clio.agent.AgentResult]) are normalized
+        to `None` so Python exits cleanly with status `0` instead of printing the return value
+        to `stderr`. Explicit `args=[...]` calls return the raw command result unchanged.
 
         Args:
             args (Sequence[str] | None): Argument list to parse. Defaults to `sys.argv[1:]`.
 
         Returns:
             Any: Return value of the executed command, an [`AgentResult`][clio.agent.AgentResult]
-                when `--json` or `--dry-run` is used, or `None` when empty help is printed.
+                when `--json` or `--dry-run` is used, `None` when empty help is printed or
+                normalized for `args=None` entry points, or a coroutine when called inside a
+                running `asyncio` event loop.
 
         Examples:
             ```python
@@ -1153,89 +1198,12 @@ class Cli:
                 return a + b
 
 
-            assert Cli(command=add).run(["2", "3"]) == 5
+            assert Cli(command=add)(["2", "3"]) == 5
             ```
         """
-        try:
-            prepared = self._prepare_execution(args)
-            if not isinstance(prepared, _PreparedExecution):
-                return prepared
-
-            if prepared.is_json:
-                caught_parse: ParseError | None = None
-                caught_exc: Exception | None = None
-                ret: Any = None
-                with _OutputCaptureContext() as cap:
-                    try:
-                        ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-                        if inspect.iscoroutine(ret):
-                            ret = asyncio.run(ret)
-                    except BrokenPipeError:
-                        raise
-                    except ParseError as p_err:
-                        caught_parse = p_err
-                    except self.catch_exceptions as exc:
-                        caught_exc = exc
-                return self._finish_json_run(prepared, ret, cap.messages, caught_parse, caught_exc)
-
-            try:
-                ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-                return asyncio.run(ret) if inspect.iscoroutine(ret) else ret
-            except BrokenPipeError:
-                raise
-            except ParseError as p_err:
-                self._handle_runtime_parse_error(p_err, prepared)
-            except self.catch_exceptions as exc:
-                self.exit(str(exc), code=getattr(exc, "exit_code", 1))
-        except BrokenPipeError:
-            self._exit_broken_pipe()
-
-    async def run_async(self, args: Sequence[str] | None = None) -> Any:
-        r"""Parse command-line arguments and await the matched command on the running event loop.
-
-        Use this instead of [`run`][clio.cli.Cli.run] when calling from inside an active
-        `async` function.
-
-        Args:
-            args (Sequence[str] | None): Argument list to parse. Defaults to `sys.argv[1:]`.
-
-        Returns:
-            Any: Return value of the executed command or an [`AgentResult`][clio.agent.AgentResult]
-                in `--json` / `--dry-run` mode.
-        """
-        try:
-            prepared = self._prepare_execution(args)
-            if not isinstance(prepared, _PreparedExecution):
-                return prepared
-
-            if prepared.is_json:
-                caught_parse: ParseError | None = None
-                caught_exc: Exception | None = None
-                ret: Any = None
-                with _OutputCaptureContext() as cap:
-                    try:
-                        ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-                        if inspect.iscoroutine(ret):
-                            ret = await ret
-                    except BrokenPipeError:
-                        raise
-                    except ParseError as p_err:
-                        caught_parse = p_err
-                    except self.catch_exceptions as exc:
-                        caught_exc = exc
-                return self._finish_json_run(prepared, ret, cap.messages, caught_parse, caught_exc)
-
-            try:
-                ret = prepared.command._invoke_values(prepared.scan.values, provided=prepared.scan.provided)
-                return await ret if inspect.iscoroutine(ret) else ret
-            except BrokenPipeError:
-                raise
-            except ParseError as p_err:
-                self._handle_runtime_parse_error(p_err, prepared)
-            except self.catch_exceptions as exc:
-                self.exit(str(exc), code=getattr(exc, "exit_code", 1))
-        except BrokenPipeError:
-            self._exit_broken_pipe()
+        if asyncio._get_running_loop() is not None:
+            return self._invoke_async(args)
+        return self._invoke_sync(args)
 
     def __enter__(self) -> Self:
         r"""Enter the CLI context manager so tracked files and errors are handled on exit."""
@@ -1273,10 +1241,6 @@ class Cli:
         """
         StreamIO.write_err(f"❌ {msg}")
         sys.exit(code)
-
-    def __del__(self) -> None:
-        r"""Close any remaining tracked file handles when the CLI is garbage-collected."""
-        self.cleanup()
 
     def cleanup(self) -> None:
         r"""Close all file handles opened through [`open_file`][clio.cli.Cli.open_file] except standard streams."""
@@ -1395,6 +1359,3 @@ class Cli:
         handle = open(file, mode)
         self._open_handles.append(handle)
         return handle
-
-
-BaseCommand._CLI_CLS = Cli

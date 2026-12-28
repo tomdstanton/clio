@@ -85,7 +85,7 @@ if __name__ == "__main__":
         description="Inspect and filter delimited text tables.",
         commands=[SummarizeCommand, FilterCommand],
         enable_agent_flags=True,
-    ).run()
+    )()
 
 import sys as _sys, tempfile as _tf  # markdown-exec: hide
 _sys.modules[__name__].__dict__.update(globals())  # markdown-exec: hide
@@ -95,8 +95,8 @@ with _tf.TemporaryDirectory() as _tmp:  # markdown-exec: hide
     _csv = Path(_tmp) / "sales.csv"  # markdown-exec: hide
     _csv.write_text("id,status,amount\n1,Paid,45\n2,Pending,19\n3,Paid,80\n", encoding="utf-8")  # markdown-exec: hide
     _cli = Cli(prog="tabletool", version="0.1.0", commands=[SummarizeCommand, FilterCommand], enable_agent_flags=True)  # markdown-exec: hide
-    assert _cli.run(["summarize", str(_csv), "--skip-header"]) == {"rows": 3, "columns": 3}  # markdown-exec: hide
-    assert _cli.run(["filter", str(_csv), "--contains", "Paid", "--skip-header"]) == {"matched": 2, "contains": "Paid"}  # markdown-exec: hide
+    assert _cli(["summarize", str(_csv), "--skip-header"]) == {"rows": 3, "columns": 3}  # markdown-exec: hide
+    assert _cli(["filter", str(_csv), "--contains", "Paid", "--skip-header"]) == {"matched": 2, "contains": "Paid"}  # markdown-exec: hide
 assert _printed == ["sales.csv: 3 rows, 3 columns", "1,Paid,45", "3,Paid,80"]  # markdown-exec: hide
 ```
 
@@ -195,7 +195,7 @@ class BundleCommand(Command):
 
 
 if __name__ == "__main__":
-    Cli(prog="archiver", commands=[BundleCommand], enable_agent_flags=True).run()
+    Cli(prog="archiver", commands=[BundleCommand], enable_agent_flags=True)()
 
 import io as _io, sys as _sys, tempfile as _tf  # markdown-exec: hide
 with _tf.TemporaryDirectory() as _tmp:  # markdown-exec: hide
@@ -207,7 +207,7 @@ with _tf.TemporaryDirectory() as _tmp:  # markdown-exec: hide
     _old_err = _sys.stderr  # markdown-exec: hide
     try:  # markdown-exec: hide
         _sys.stderr = _io.StringIO()  # markdown-exec: hide
-        _res = Cli(prog="archiver", commands=[BundleCommand], agent_mode=False).run(["bundle", str(_src), "-o", str(_out)])  # markdown-exec: hide
+        _res = Cli(prog="archiver", commands=[BundleCommand], agent_mode=False)(["bundle", str(_src), "-o", str(_out)])  # markdown-exec: hide
     finally:  # markdown-exec: hide
         _sys.stderr = _old_err  # markdown-exec: hide
     assert _out.is_file() and _res["files"] == 2 and _res["bytes"] == 16  # markdown-exec: hide
@@ -257,12 +257,12 @@ from clio.cli import Cli as _Cli  # markdown-exec: hide
 _printed: list[str] = []  # markdown-exec: hide
 print = lambda *a, **_: _printed.append(" ".join(map(str, a)))  # markdown-exec: hide
 _cli = _Cli(prog="stats.py:describe", command=describe, enable_agent_flags=True)  # markdown-exec: hide
-assert _cli.run(["12.5", "18.0", "22.4", "19.1", "--precision", "1"]) == {"count": 4.0, "mean": 18.0, "min": 12.5, "max": 22.4}  # markdown-exec: hide
+assert _cli(["12.5", "18.0", "22.4", "19.1", "--precision", "1"]) == {"count": 4.0, "mean": 18.0, "min": 12.5, "max": 22.4}  # markdown-exec: hide
 _raw = _io.BytesIO()  # markdown-exec: hide
 _old_out = _sys.stdout  # markdown-exec: hide
 try:  # markdown-exec: hide
     _sys.stdout = _io.TextIOWrapper(_raw, encoding="utf-8")  # markdown-exec: hide
-    _cli.run(["12.5", "18.0", "22.4", "19.1", "--json"])  # markdown-exec: hide
+    _cli(["12.5", "18.0", "22.4", "19.1", "--json"])  # markdown-exec: hide
     _sys.stdout.flush()  # markdown-exec: hide
     _payload = _json.loads(_raw.getvalue())  # markdown-exec: hide
 finally:  # markdown-exec: hide

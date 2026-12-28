@@ -54,11 +54,11 @@ Suppose you already wrote a plain Python function with [type hints](https://docs
 
 
     if __name__ == "__main__":
-        Cli(prog="greet", command=greet).run()
+        Cli(prog="greet", command=greet)()
 
     _printed: list[str] = []  # markdown-exec: hide
     print = lambda *a, **_: _printed.append(" ".join(map(str, a)))  # markdown-exec: hide
-    Cli(prog="greet", command=greet).run(["Alice", "--times", "2", "--shout"])  # markdown-exec: hide
+    Cli(prog="greet", command=greet)(["Alice", "--times", "2", "--shout"])  # markdown-exec: hide
     assert _printed == ["HELLO, ALICE!", "HELLO, ALICE!"]  # markdown-exec: hide
     ```
 
@@ -179,11 +179,11 @@ Everyday scripts often accept one or more file [Path](https://docs.python.org/3/
 
 
     if __name__ == "__main__":
-        Cli(prog="exporter", command=export_rows).run()
+        Cli(prog="exporter", command=export_rows)()
 
     _printed: list[str] = []  # markdown-exec: hide
     print = lambda *a, **_: _printed.append(" ".join(map(str, a)))  # markdown-exec: hide
-    _res = Cli(prog="exporter", command=export_rows).run(["a.txt", "b.txt", "-f", "tsv", "--limit", "50"])  # markdown-exec: hide
+    _res = Cli(prog="exporter", command=export_rows)(["a.txt", "b.txt", "-f", "tsv", "--limit", "50"])  # markdown-exec: hide
     assert _res == {"files": ["a.txt", "b.txt"], "fmt": "tsv", "limit": 50}  # markdown-exec: hide
     assert _printed == ["Exporting 2 files as tsv (limit=50)"]  # markdown-exec: hide
     ```
@@ -318,13 +318,13 @@ As a script grows into a multi-command tool (like `git add` and `git status`), y
 
 
     if __name__ == "__main__":
-        Cli(prog="notes", commands=[AddCommand, ListCommand]).run()
+        Cli(prog="notes", commands=[AddCommand, ListCommand])()
 
     _printed: list[str] = []  # markdown-exec: hide
     print = lambda *a, **_: _printed.append(" ".join(map(str, a)))  # markdown-exec: hide
     _app = Cli(prog="notes", commands=[AddCommand, ListCommand])  # markdown-exec: hide
-    _app.run(["add", "Buy milk", "--tag", "home"])  # markdown-exec: hide
-    _app.run(["list", "--limit", "5"])  # markdown-exec: hide
+    _app(["add", "Buy milk", "--tag", "home"])  # markdown-exec: hide
+    _app(["list", "--limit", "5"])  # markdown-exec: hide
     assert _printed == ["[home] Buy milk", "Showing up to 5 notes"]  # markdown-exec: hide
     ```
 
@@ -491,15 +491,15 @@ When several subcommands share the same options (such as a table delimiter and h
 
 
     if __name__ == "__main__":
-        Cli(prog="tabletool", commands=[SummarizeCommand, PreviewCommand]).run()
+        Cli(prog="tabletool", commands=[SummarizeCommand, PreviewCommand])()
 
     import sys as _sys  # markdown-exec: hide
     _sys.modules[__name__].__dict__.update(globals())  # markdown-exec: hide
     _printed: list[str] = []  # markdown-exec: hide
     print = lambda *a, **_: _printed.append(" ".join(map(str, a)))  # markdown-exec: hide
     _app = Cli(prog="tabletool", commands=[SummarizeCommand, PreviewCommand])  # markdown-exec: hide
-    _app.run(["summarize", "sales.csv", "-d", ";", "--skip-header"])  # markdown-exec: hide
-    _app.run(["preview", "sales.csv", "-d", "|", "--rows", "3"])  # markdown-exec: hide
+    _app(["summarize", "sales.csv", "-d", ";", "--skip-header"])  # markdown-exec: hide
+    _app(["preview", "sales.csv", "-d", "|", "--rows", "3"])  # markdown-exec: hide
     assert _printed == [  # markdown-exec: hide
         "summarize sales.csv: delimiter=';', skip_header=True",  # markdown-exec: hide
         "preview sales.csv: rows=3, delimiter='|'",  # markdown-exec: hide
@@ -694,7 +694,7 @@ Real command-line tools often show progress while running for a person, yet need
 
 
     if __name__ == "__main__":
-        Cli(prog="checker", commands=[CheckCommand], enable_agent_flags=True).run()
+        Cli(prog="checker", commands=[CheckCommand], enable_agent_flags=True)()
 
     import io as _io, json as _json, sys as _sys  # markdown-exec: hide
     _raw = _io.BytesIO()  # markdown-exec: hide
@@ -702,7 +702,7 @@ Real command-line tools often show progress while running for a person, yet need
     try:  # markdown-exec: hide
         _sys.stdout = _io.TextIOWrapper(_raw, encoding="utf-8")  # markdown-exec: hide
         _sys.stderr = _io.StringIO()  # markdown-exec: hide
-        Cli(prog="checker", commands=[CheckCommand], enable_agent_flags=True).run(["check", "a", "b", "--json"])  # markdown-exec: hide
+        Cli(prog="checker", commands=[CheckCommand], enable_agent_flags=True)(["check", "a", "b", "--json"])  # markdown-exec: hide
         _sys.stdout.flush()  # markdown-exec: hide
         _payload = _json.loads(_raw.getvalue())  # markdown-exec: hide
     finally:  # markdown-exec: hide

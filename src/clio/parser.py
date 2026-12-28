@@ -158,6 +158,28 @@ class ScanPlan:
 
     _STDIN_SENTINELS: ClassVar[frozenset[str]] = frozenset({"-", "stdin", "/dev/stdin"})
     _STDOUT_SENTINELS: ClassVar[frozenset[str]] = frozenset({"-", "stdout", "/dev/stdout"})
+    GLOBAL_FLAG_SPECS: ClassVar[tuple[tuple[tuple[str, ...], str], ...]] = (
+        (("-h", "--help"), "Show this help message and exit"),
+        (("-V", "--verbose"), "Enable verbose output/progress"),
+    )
+    VERSION_FLAG_SPEC: ClassVar[tuple[tuple[str, ...], str]] = (
+        ("-v", "--version"),
+        "Show program's version number and exit",
+    )
+    AGENT_FLAG_SPECS: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("--json", "Emit structured JSON execution envelope"),
+        ("--dry-run", "Validate arguments and inspect resolved CallPlan without executing"),
+        ("--schema", "Print JSON Schema specification and exit"),
+        ("--help-md", "Print Markdown reference documentation and exit"),
+        ("--skill", "Print Agent SKILL.md specification and exit"),
+    )
+    AGENT_EAGER_ACTIONS: ClassVar[Mapping[str, EagerAction]] = types.MappingProxyType(
+        {
+            "--schema": "schema",
+            "--help-md": "help_md",
+            "--skill": "skill",
+        }
+    )
 
     positionals: tuple[ParameterSpec, ...]
     options: tuple[ParameterSpec, ...]
@@ -367,25 +389,46 @@ class ScanPlan:
                 usage=usage,
             )
 
+    @classmethod
+    def builtin_flags(
+        cls,
+        *,
+        allow_version: bool,
+        enable_agent_flags: bool,
+        shadowed: Mapping[str, Any] | None = None,
+    ) -> tuple[str, ...]:
+        r"""Return built-in global, version, and agent flags not shadowed by command options.
+
+        Args:
+            allow_version (bool): Include `-v` and `--version`.
+            enable_agent_flags (bool): Include `--json`, `--dry-run`, `--schema`, `--help-md`, and `--skill`.
+            shadowed (Mapping[str, Any] | None): Existing command flag map whose keys take precedence.
+
+        Returns:
+            tuple[str, ...]: Ordered built-in flag names valid at this routing or command level.
+        """
+        skip = shadowed or {}
+        pool: list[str] = [flag for flags, _ in cls.GLOBAL_FLAG_SPECS for flag in flags if flag not in skip]
+        if allow_version:
+            pool.extend(flag for flag in cls.VERSION_FLAG_SPEC[0] if flag not in skip)
+        if enable_agent_flags:
+            pool.extend(flag for flag, _ in cls.AGENT_FLAG_SPECS if flag not in skip)
+        return tuple(pool)
+
     def _builtin_flag_pool(
         self,
         *,
         allow_version: bool,
         enable_agent_flags: bool,
     ) -> tuple[str, ...]:
-        pool: list[str] = list(self.known_flags)
-        for g_flag in ("-h", "--help", "-V", "--verbose"):
-            if g_flag not in self.flag_map:
-                pool.append(g_flag)
-        if allow_version:
-            for v_flag in ("-v", "--version"):
-                if v_flag not in self.flag_map:
-                    pool.append(v_flag)
-        if enable_agent_flags:
-            for a_flag in ("--json", "--dry-run", "--schema", "--help-md", "--skill"):
-                if a_flag not in self.flag_map:
-                    pool.append(a_flag)
-        return tuple(pool)
+        return (
+            *self.known_flags,
+            *self.builtin_flags(
+                allow_version=allow_version,
+                enable_agent_flags=enable_agent_flags,
+                shadowed=self.flag_map,
+            ),
+        )
 
     def _coerce_with_parse_error(
         self,
@@ -467,13 +510,8 @@ class ScanPlan:
             if allow_version and tok in ("-v", "--version") and tok not in flag_map:
                 return ScanResult(values={}, verbose=verbose, json_mode=json_mode, eager_action="version")
             if enable_agent_flags and tok not in flag_map:
-                match tok:
-                    case "--schema":
-                        return ScanResult(values={}, verbose=verbose, json_mode=json_mode, eager_action="schema")
-                    case "--help-md":
-                        return ScanResult(values={}, verbose=verbose, json_mode=json_mode, eager_action="help_md")
-                    case "--skill":
-                        return ScanResult(values={}, verbose=verbose, json_mode=json_mode, eager_action="skill")
+                if (action := self.AGENT_EAGER_ACTIONS.get(tok)) is not None:
+                    return ScanResult(values={}, verbose=verbose, json_mode=json_mode, eager_action=action)
 
         raw_opt_tokens: dict[str, Any] = {}
         provided_opts: set[str] = set()

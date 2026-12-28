@@ -1,4 +1,4 @@
-r"""Signature, type-hint, docstring, and `@dataclass` inspection helpers (`DocstringParser`, `DocstringSpec`, `CompiledSpecs`, `DataclassTree`)."""
+r"""Signature, type-hint, docstring, and `@dataclass` inspection helpers (`DocstringParser`, `CompiledSpecs`, `DataclassBinding`)."""
 
 import annotationlib
 import dataclasses
@@ -12,26 +12,22 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from inspect import Parameter, Signature
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Never, final
 
 from clio.arg import Arg, ParameterSpec
 
 
 @dataclass(frozen=True, slots=True)
-class DataclassTree:
-    r"""Blueprint describing how a `@dataclass` parameter maps to flattened command-line flags.
-
-    When a command accepts a `@dataclass` (including nested `@dataclass` fields), `clio`
-    turns its fields into individual CLI flags and stores the mapping in a `DataclassTree`
-    so the original dataclass objects can be rebuilt at run time.
+class DataclassBinding:
+    r"""Reusable plan for mapping a `@dataclass` (and nested `@dataclass` fields) to flattened CLI flags and rebuilding it.
 
     Attributes:
         param_name (str): Parameter or field name on the target callable or parent dataclass
-            (`""` when this tree describes the root dataclass itself).
+            (`""` when this binding describes the root dataclass itself).
         dc_cls (type[Any]): Target `@dataclass` class to construct when the command runs.
         field_map (tuple[tuple[str, str], ...]): Pairs of `(dataclass_field, cli_param_name)`
             for direct fields on `dc_cls`.
-        nested (tuple[DataclassTree, ...]): Child trees for nested `@dataclass` fields.
+        nested (tuple[DataclassBinding, ...]): Child bindings for nested `@dataclass` fields.
         required_fields (tuple[tuple[str, str], ...]): Pairs of `(dataclass_field, cli_flag)`
             for fields that have no default and must be supplied whenever this dataclass is active.
         optional_none (bool): Whether the parameter accepts `None` and defaults to `None`, so
@@ -51,19 +47,160 @@ class DataclassTree:
             port: int = 8080
 
 
-        specs, tree = DocstringParser.compile_dataclass(Server)
-        print(tree.field_map)
+        _, binding = DocstringParser.compile_dataclass(Server)
+        assert binding.hydrate({"host": "localhost", "port": 9000}) == Server("localhost", 9000)
         ```
     """
 
     param_name: str
     dc_cls: type[Any]
     field_map: tuple[tuple[str, str], ...] = ()
-    nested: tuple[DataclassTree, ...] = ()
+    nested: tuple[DataclassBinding, ...] = ()
     required_fields: tuple[tuple[str, str], ...] = ()
     optional_none: bool = False
     is_positional_only: bool = False
     default_instance: Any = None
+
+    def consumed_cli_names(self) -> frozenset[str]:
+        r"""Return every CLI parameter name owned by this dataclass and its nested dataclasses.
+
+        Returns:
+            frozenset[str]: All CLI parameter names consumed by this subtree.
+        """
+        names = {cli_name for _, cli_name in self.field_map}
+        for child in self.nested:
+            names.update(child.consumed_cli_names())
+        return frozenset(names)
+
+    def is_activated(self, provided: frozenset[str] | None, values: Mapping[str, Any]) -> bool:
+        r"""Check whether any CLI flag or environment variable in this dataclass subtree was supplied.
+
+        Args:
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            values (Mapping[str, Any]): Parsed parameter values keyed by CLI parameter name.
+
+        Returns:
+            bool: `True` if at least one field in this dataclass or a nested child was supplied.
+        """
+        if provided is not None:
+            if any(cli_name in provided for _, cli_name in self.field_map):
+                return True
+            return any(child.is_activated(provided, values) for child in self.nested)
+        if any(cli_name in values and values[cli_name] is not None for _, cli_name in self.field_map):
+            return True
+        return any(child.is_activated(None, values) for child in self.nested)
+
+    def inactive_cli_names(
+        self,
+        provided: frozenset[str] | None,
+        values: Mapping[str, Any],
+    ) -> set[str]:
+        r"""Return CLI parameter names belonging to unused optional (`| None`) dataclass subtrees.
+
+        Args:
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            values (Mapping[str, Any]): Parsed parameter values keyed by CLI parameter name.
+
+        Returns:
+            set[str]: CLI parameter names whose owning optional dataclass remained `None`.
+        """
+        if self.optional_none and not self.is_activated(provided, values):
+            return set(self.consumed_cli_names())
+        inactive: set[str] = set()
+        for child in self.nested:
+            inactive.update(child.inactive_cli_names(provided, values))
+        return inactive
+
+    def missing_required_flags(
+        self,
+        provided: frozenset[str] | None,
+        values: Mapping[str, Any],
+        *,
+        skip_fields: frozenset[str] = frozenset(),
+    ) -> list[str]:
+        r"""Find any missing required CLI flags inside active (including newly activated optional) dataclasses.
+
+        Args:
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            values (Mapping[str, Any]): Parsed parameter values keyed by CLI parameter name.
+            skip_fields (frozenset[str]): Field names to skip (for example defaulted constructor fields
+                overridden by a method parameter).
+
+        Returns:
+            list[str]: Missing CLI flag labels (empty when all required fields are present).
+        """
+        if self.optional_none and not self.is_activated(provided, values):
+            return []
+        cli_by_field = dict(self.field_map)
+        missing: list[str] = []
+        for dc_field, flag_label in self.required_fields:
+            if dc_field in skip_fields:
+                continue
+            cli_name = cli_by_field.get(dc_field, dc_field)
+            present = (
+                (cli_name in provided)
+                if provided is not None
+                else (cli_name in values and values[cli_name] is not None)
+            )
+            if not present:
+                missing.append(flag_label)
+        for child in self.nested:
+            if child.param_name not in skip_fields:
+                missing.extend(child.missing_required_flags(provided, values))
+        return missing
+
+    def resolve_fields(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+        skip_fields: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        r"""Collect direct and nested keyword arguments needed to construct `self.dc_cls`.
+
+        Args:
+            values (Mapping[str, Any]): Parsed CLI parameter values.
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            skip_fields (frozenset[str]): Field names to exclude from the returned mapping.
+
+        Returns:
+            dict[str, Any]: Keyword arguments keyed by `self.dc_cls` field names.
+        """
+        dc_kwargs: dict[str, Any] = {}
+        for dc_field, cli_name in self.field_map:
+            if dc_field not in skip_fields and cli_name in values:
+                dc_kwargs[dc_field] = values[cli_name]
+        for child in self.nested:
+            if child.param_name not in skip_fields:
+                dc_kwargs[child.param_name] = child.hydrate(values, provided=provided)
+        return dc_kwargs
+
+    def hydrate(
+        self,
+        values: Mapping[str, Any],
+        *,
+        provided: frozenset[str] | None = None,
+        skip_fields: frozenset[str] = frozenset(),
+    ) -> Any:
+        r"""Construct (or update) an instance of `self.dc_cls` from parsed CLI values.
+
+        Returns `None` when `optional_none` is `True` and none of this dataclass's flags were
+        provided. If `default_instance` is set, returns a copy updated via `dataclasses.replace()`.
+
+        Args:
+            values (Mapping[str, Any]): Parsed CLI parameter values.
+            provided (frozenset[str] | None): Parameter names explicitly supplied via CLI or environment.
+            skip_fields (frozenset[str]): Field names to omit from construction.
+
+        Returns:
+            Any: Constructed `self.dc_cls` instance, or `None` if this optional dataclass was inactive.
+        """
+        if self.optional_none and not self.is_activated(provided, values):
+            return None
+        dc_kwargs = self.resolve_fields(values, provided=provided, skip_fields=skip_fields)
+        if self.default_instance is not None and isinstance(self.default_instance, self.dc_cls):
+            return dataclasses.replace(self.default_instance, **dc_kwargs)
+        return self.dc_cls(**dc_kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,9 +212,9 @@ class CompiledSpecs:
             flattening nested dataclasses and resolving any flag name collisions.
         pos_params (tuple[str, ...]): Positional-only parameter names in declaration order.
         kw_params (tuple[str, ...]): Regular positional-or-keyword and keyword-only parameter names.
-        dc_trees (tuple[DataclassTree, ...]): Unpacked trees for `@dataclass` parameters passed
+        dc_bindings (tuple[DataclassBinding, ...]): Unpacked bindings for `@dataclass` parameters passed
             into the callable.
-        self_dc_tree (DataclassTree | None): Root `@dataclass` tree when inspecting a callable
+        self_dc_binding (DataclassBinding | None): Root `@dataclass` binding when inspecting a callable
             `@dataclass` class or a method on a `@dataclass`.
         init_only_names (frozenset[str]): CLI parameter names that only populate the class
             constructor rather than being forwarded to the method body.
@@ -103,8 +240,8 @@ class CompiledSpecs:
     specs: tuple[ParameterSpec, ...] = ()
     pos_params: tuple[str, ...] = ()
     kw_params: tuple[str, ...] = ()
-    dc_trees: tuple[DataclassTree, ...] = ()
-    self_dc_tree: DataclassTree | None = None
+    dc_bindings: tuple[DataclassBinding, ...] = ()
+    self_dc_binding: DataclassBinding | None = None
     init_only_names: frozenset[str] = frozenset()
     skip_init_fields: frozenset[str] = frozenset()
     has_var_kw: bool = False
@@ -139,47 +276,9 @@ class _PendingDcNode:
     default_instance: Any = None
 
 
-@dataclass(frozen=True, slots=True)
-class DocstringSpec:
-    r"""Cached summary of a class or function's docstring text, prose sections, and parameter definitions.
-
-    Attributes:
-        description (str): Full introductory description with structured docstring sections removed.
-        help_text (str): Short first-line summary shown in subcommand overview tables.
-        parameters (Mapping[str, str]): Read-only map from parameter names to their help text.
-        specs (tuple[ParameterSpec, ...]): Ordered tuple of CLI parameter specifications.
-        sections (Mapping[str, str]): Read-only map of parsed prose sections (`"notes"`, `"tips"`,
-            `"important"`, `"warnings"`, `"examples"`, `"see_also"`, `"references"`).
-
-    Examples:
-        ```python
-        from clio.docstr import DocstringParser
-
-
-        def compress(path: str, level: int = 6) -> None:
-            '''Compress a file to gzip format.'''
-
-
-        info = DocstringParser.inspect(compress)
-        print(info.help_text)
-        print([spec.flag_name for spec in info.specs])
-        ```
-    """
-
-    description: str = ""
-    help_text: str = ""
-    parameters: Mapping[str, str] = field(default_factory=dict)
-    specs: tuple[ParameterSpec, ...] = ()
-    sections: Mapping[str, str] = field(default_factory=dict)
-
-    @property
-    def examples(self) -> str:
-        r"""Extracted `Examples:` section body, or `""` if none was defined."""
-        return self.sections.get("examples", "")
-
-
+@final
 class DocstringParser:
-    r"""Reads Python signatures, type hints, Google/NumPy docstrings, and `@dataclass` fields.
+    r"""Static namespace that reads Python signatures, type hints, Google/NumPy docstrings, and `@dataclass` fields.
 
     Results are cached at the class level so repeated lookups for the same command or function
     do not re-parse docstrings or re-evaluate type hints. Supports deferred annotations, forward
@@ -196,18 +295,23 @@ class DocstringParser:
             return msg.upper() if loud else msg
 
 
-        spec = DocstringParser.inspect(greet)
-        print(spec.help_text)
-        print([p.flag_name for p in spec.specs])
+        compiled = DocstringParser.compile_callable(greet)
+        print([p.flag_name for p in compiled.specs])
         ```
     """
 
     _CACHE: ClassVar[dict[Any, dict[str, str]]] = {}
     _DESC_CACHE: ClassVar[dict[Any, tuple[str, str]]] = {}
     _SECTION_CACHE: ClassVar[dict[Any, dict[str, str]]] = {}
-    _SPEC_CACHE: ClassVar[dict[Any, tuple[ParameterSpec, ...]]] = {}
-    _DOC_SPEC_CACHE: ClassVar[dict[Any, DocstringSpec]] = {}
     _SIG_CACHE: ClassVar[dict[Any, tuple[Signature, dict[str, Any]]]] = {}
+
+    def __new__(cls, *_args: object, **_kwargs: object) -> Never:
+        r"""Prevent instantiation of static namespace class.
+
+        Raises:
+            TypeError: Always raised when instantiated.
+        """
+        raise TypeError("The DocstringParser class is a static namespace and cannot be instantiated.")
 
     _PROSE_SECTION_MAP: ClassVar[Mapping[str, str]] = {
         "note": "notes",
@@ -256,13 +360,11 @@ class DocstringParser:
 
     @classmethod
     def clear_cache(cls) -> None:
-        r"""Clear all cached docstrings, sections, signatures, and compiled parameter specifications."""
+        r"""Clear all cached docstrings, sections, and signatures."""
         for cache in (
             cls._CACHE,
             cls._DESC_CACHE,
             cls._SECTION_CACHE,
-            cls._SPEC_CACHE,
-            cls._DOC_SPEC_CACHE,
             cls._SIG_CACHE,
         ):
             cache.clear()
@@ -430,9 +532,7 @@ class DocstringParser:
             cls._SECTION_CACHE[key] = sections
         return dict(sections)
 
-    _IGNORED_BASES: ClassVar[frozenset[str]] = frozenset(
-        "BaseCommand Command CommandGroup DataclassCommand FunctionCommand BoundMethodCommand".split()
-    )
+    _IGNORED_BASES: ClassVar[frozenset[str]] = frozenset("BaseCommand Command CommandGroup CompiledCommand".split())
 
     @classmethod
     def _is_ignored_base(cls, base: type[Any]) -> bool:
@@ -1035,8 +1135,8 @@ class DocstringParser:
             leaf.final_spec = dataclasses.replace(leaf.base_spec, name=leaf.final_name, arg_meta=updated_meta)
 
     @classmethod
-    def _freeze_dc_node(cls, node: _PendingDcNode) -> DataclassTree:
-        r"""Convert a disambiguated `_PendingDcNode` into an immutable `DataclassTree`."""
+    def _freeze_dc_node(cls, node: _PendingDcNode) -> DataclassBinding:
+        r"""Convert a disambiguated `_PendingDcNode` into an immutable `DataclassBinding`."""
         field_map = tuple((lf.field_name, lf.final_name) for lf in node.direct_leaves)
         required_fields = tuple(
             (lf.field_name, lf.final_spec.flag_name if lf.final_spec is not None else lf.final_name)
@@ -1044,7 +1144,7 @@ class DocstringParser:
             if lf.originally_required
         )
         nested = tuple(cls._freeze_dc_node(ch) for ch in node.children)
-        return DataclassTree(
+        return DataclassBinding(
             param_name=node.param_name,
             dc_cls=node.dc_cls,
             field_map=field_map,
@@ -1117,8 +1217,8 @@ class DocstringParser:
         default_instance: Any = None,
         only_coercible: bool = False,
         is_root_dc: bool = True,
-    ) -> tuple[tuple[ParameterSpec, ...], DataclassTree]:
-        r"""Turn a `@dataclass` class into CLI parameter specifications and a reconstruction tree.
+    ) -> tuple[tuple[ParameterSpec, ...], DataclassBinding]:
+        r"""Turn a `@dataclass` class into CLI parameter specifications and a reconstruction binding.
 
         Nested `@dataclass` fields are unpacked recursively, and any overlapping field names
         automatically receive minimal prefixes so flags stay unique.
@@ -1132,8 +1232,8 @@ class DocstringParser:
                 overridden via `Arg(positional=False)`.
 
         Returns:
-            tuple[tuple[ParameterSpec, ...], DataclassTree]: Ordered parameter specifications and
-                the matching [`DataclassTree`][clio.docstr.DataclassTree].
+            tuple[tuple[ParameterSpec, ...], DataclassBinding]: Ordered parameter specifications and
+                the matching [`DataclassBinding`][clio.docstr.DataclassBinding].
 
         Examples:
             ```python
@@ -1147,7 +1247,7 @@ class DocstringParser:
                 jobs: int = 4
 
 
-            specs, tree = DocstringParser.compile_dataclass(BuildOpts)
+            specs, binding = DocstringParser.compile_dataclass(BuildOpts)
             print([(s.name, s.flag_name) for s in specs])
             ```
         """
@@ -1171,7 +1271,7 @@ class DocstringParser:
         doc_source: Any = None,
         self_dc_cls: type[Any] | None = None,
     ) -> CompiledSpecs:
-        r"""Compile a function or method into CLI parameter specifications and `@dataclass` trees.
+        r"""Compile a function or method into CLI parameter specifications and `@dataclass` bindings.
 
         When `self_dc_cls` is provided, constructor fields on `self_dc_cls` are fused with the
         callable's own parameters and any colliding flag names are disambiguated together.
@@ -1184,7 +1284,7 @@ class DocstringParser:
                 fused with `callable_obj`'s parameters.
 
         Returns:
-            CompiledSpecs: Unified parameter specifications and dataclass blueprints.
+            CompiledSpecs: Unified parameter specifications and dataclass bindings.
         """
         call_leaves, call_dc_nodes, pos_params, kw_params, has_var_kw, is_async = cls._extract_callable_entries(
             callable_obj,
@@ -1200,7 +1300,7 @@ class DocstringParser:
                 specs=final_specs,
                 pos_params=tuple(pos_params),
                 kw_params=tuple(kw_params),
-                dc_trees=tuple(cls._freeze_dc_node(n) for n in call_dc_nodes),
+                dc_bindings=tuple(cls._freeze_dc_node(n) for n in call_dc_nodes),
                 has_var_kw=has_var_kw,
                 is_async=is_async,
             )
@@ -1232,8 +1332,8 @@ class DocstringParser:
             specs=cls._order_fused_specs(kept_init, kept_call),
             pos_params=filtered_pos,
             kw_params=filtered_kw,
-            dc_trees=tuple(cls._freeze_dc_node(n) for n in call_dc_nodes),
-            self_dc_tree=cls._freeze_dc_node(self_node),
+            dc_bindings=tuple(cls._freeze_dc_node(n) for n in call_dc_nodes),
+            self_dc_binding=cls._freeze_dc_node(self_node),
             init_only_names=frozenset(init_only_names),
             skip_init_fields=skip_init_fields,
             has_var_kw=has_var_kw,
@@ -1257,7 +1357,7 @@ class DocstringParser:
         Returns:
             tuple[CompiledSpecs, CompiledSpecs | None]: A `(method_compiled, init_compiled)` pair.
                 `init_compiled` is `None` when `owner_cls` is a `@dataclass` (handled via
-                `self_dc_tree`) or defines no custom `__init__`.
+                `self_dc_binding`) or defines no custom `__init__`.
         """
         if dataclasses.is_dataclass(owner_cls):
             return (
@@ -1296,7 +1396,7 @@ class DocstringParser:
             specs=init_specs,
             pos_params=tuple(p for p in init_pos if p not in skip_init_fields),
             kw_params=tuple(k for k in init_kw if k not in skip_init_fields),
-            dc_trees=tuple(cls._freeze_dc_node(n) for n in init_dc_nodes),
+            dc_bindings=tuple(cls._freeze_dc_node(n) for n in init_dc_nodes),
             skip_init_fields=skip_init_fields,
             has_var_kw=init_var_kw,
             is_async=False,
@@ -1305,46 +1405,13 @@ class DocstringParser:
             specs=cls._order_fused_specs(kept_init, kept_call),
             pos_params=filtered_call_pos,
             kw_params=filtered_call_kw,
-            dc_trees=tuple(cls._freeze_dc_node(n) for n in call_dc_nodes),
+            dc_bindings=tuple(cls._freeze_dc_node(n) for n in call_dc_nodes),
             init_only_names=frozenset(init_only_names),
             skip_init_fields=skip_init_fields,
             has_var_kw=call_var_kw,
             is_async=call_async,
         )
         return method_compiled, init_compiled
-
-    @classmethod
-    def get_callable_specs(
-        cls,
-        callable_obj: Callable[..., Any],
-        *,
-        owner: Any = None,
-        doc_source: Any = None,
-    ) -> list[ParameterSpec]:
-        r"""Extract ordered CLI parameter specifications for a single function or method.
-
-        Args:
-            callable_obj (Callable[..., Any]): Function or method to inspect.
-            owner (Any): Optional enclosing class context for resolving forward references.
-            doc_source (Any): Object to read parameter docstrings from (defaults to `callable_obj`).
-
-        Returns:
-            list[ParameterSpec]: Ordered list of compiled parameter specifications.
-        """
-        return list(cls.compile_callable(callable_obj, owner=owner, doc_source=doc_source).specs)
-
-    @classmethod
-    def _resolve_callable(cls, target: type[Any] | Callable[..., Any]) -> Callable[..., Any]:
-        r"""Resolve the underlying callable to inspect for signature parameters."""
-        if isinstance(target, type):
-            if cls._is_clio_command_cls(target):
-                return target.__call__
-            has_custom_init = any("__init__" in b.__dict__ and not cls._is_ignored_base(b) for b in target.__mro__)
-            has_custom_call = any("__call__" in b.__dict__ and not cls._is_ignored_base(b) for b in target.__mro__)
-            if has_custom_call and not has_custom_init:
-                return target.__call__
-            return target.__init__
-        return target
 
     @classmethod
     def has_custom_call(cls, target: type[Any]) -> bool:
@@ -1361,101 +1428,3 @@ class DocstringParser:
         if not any("__call__" in b.__dict__ and not cls._is_ignored_base(b) for b in target.__mro__):
             return False
         return not getattr(target.__call__, "__isabstractmethod__", False)
-
-    @classmethod
-    def get_parameter_specs(cls, target: type[Any] | Callable[..., Any]) -> list[ParameterSpec]:
-        r"""Extract and cache CLI parameter specifications for a class, `@dataclass`, or callable.
-
-        Combines function signatures, type hints, `Annotated[T, Arg(...)]` metadata, default
-        values, and parsed docstrings into ordered [`ParameterSpec`][clio.arg.ParameterSpec] items.
-
-        Args:
-            target (type[Any] | Callable[..., Any]): Class, `@dataclass`, function, or method to inspect.
-
-        Returns:
-            list[ParameterSpec]: Ordered list of parameter specifications.
-        """
-        key = cls._cache_key(target)
-        if key is not None and (cached := cls._SPEC_CACHE.get(key)) is not None:
-            return list(cached)
-
-        if isinstance(target, type) and dataclasses.is_dataclass(target):
-            if cls.has_custom_call(target):
-                specs = list(
-                    cls.compile_callable(
-                        target.__call__,
-                        owner=target,
-                        doc_source=target,
-                        self_dc_cls=target,
-                    ).specs
-                )
-            else:
-                specs = list(cls.compile_dataclass(target)[0])
-            if key is not None:
-                cls._SPEC_CACHE[key] = tuple(specs)
-            return specs
-
-        callable_obj = cls._resolve_callable(target)
-        eval_owner = (
-            target if isinstance(target, type) else cls._eval_owner(callable_obj, None, inspect.unwrap(callable_obj))
-        )
-        specs = cls.get_callable_specs(callable_obj, owner=eval_owner, doc_source=target)
-
-        if (
-            not specs
-            and inspect.ismethod(target)
-            and isinstance(target.__self__, object)
-            and dataclasses.is_dataclass(type(target.__self__))
-        ):
-            specs = list(cls.compile_dataclass(type(target.__self__))[0])
-
-        if key is not None:
-            cls._SPEC_CACHE[key] = tuple(specs)
-        return specs
-
-    @classmethod
-    def inspect(cls, target: type[Any] | Callable[..., Any]) -> DocstringSpec:
-        r"""Build and cache a complete [`DocstringSpec`][clio.docstr.DocstringSpec] for a class or callable.
-
-        Args:
-            target (type[Any] | Callable[..., Any]): Class, `@dataclass`, function, or method to inspect.
-
-        Returns:
-            DocstringSpec: Cached description, summary line, parameter help map, and parameter specs.
-
-        Examples:
-            ```python
-            from clio.docstr import DocstringParser
-
-
-            def fetch(url: str, timeout: float = 5.0) -> None:
-                '''Download a URL with a configurable timeout.'''
-
-
-            spec = DocstringParser.inspect(fetch)
-            print(spec.help_text, len(spec.specs))
-            ```
-        """
-        key = cls._cache_key(target)
-        if key is not None and (cached := cls._DOC_SPEC_CACHE.get(key)) is not None:
-            return cached
-
-        description, help_text = cls.parse_description(target)
-        params = cls.parse_parameters(target)
-        sections = cls.parse_sections(target)
-        specs = tuple(cls.get_parameter_specs(target))
-        merged_params = dict(params)
-        for s in specs:
-            if s.docstring:
-                merged_params[s.name] = s.docstring
-
-        result = DocstringSpec(
-            description=description,
-            help_text=help_text,
-            parameters=types.MappingProxyType(merged_params),
-            specs=specs,
-            sections=types.MappingProxyType(sections),
-        )
-        if key is not None:
-            cls._DOC_SPEC_CACHE[key] = result
-        return result

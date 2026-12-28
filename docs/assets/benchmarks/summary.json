@@ -15,7 +15,7 @@
       "name": "Cold CommandSpec Compilation",
       "short_label": "Cold CommandSpec Compile",
       "category": "Compile",
-      "description": "Single-pass cold introspection (annotations + `ScanPlan.compile` + `CallPlan.compile`).",
+      "description": "Single-pass cold introspection (annotations + `ScanPlan.compile` + `CallPlan.from_compiled`).",
       "max_median_us": 750.0
     },
     {
@@ -28,10 +28,10 @@
     },
     {
       "case_id": "dataclass_binding_compile",
-      "name": "DataclassCommand Spec Compilation",
-      "short_label": "DataclassCommand Compile",
+      "name": "CompiledCommand Dataclass Compilation",
+      "short_label": "CompiledCommand Compile",
       "category": "Compile",
-      "description": "Wrap a `@dataclass(frozen=True, slots=True)` via `Command.from_dataclass()` with cached `DocstringSpec`.",
+      "description": "Wrap a `@dataclass(frozen=True, slots=True)` via `Command.from_dataclass()` into a `CompiledCommand`.",
       "max_median_us": 400.0
     },
     {
@@ -47,7 +47,7 @@
       "name": "ScanPlan Parse & CallPlan Dispatch",
       "short_label": "ScanPlan + CallPlan Run",
       "category": "Runtime",
-      "description": "End-to-end `cli.run([...])` native `ScanPlan.parse()` and fast-path `CallPlan.invoke()` dispatch.",
+      "description": "End-to-end `cli([...])` native `ScanPlan.parse()` and fast-path `CallPlan.invoke()` dispatch.",
       "max_median_us": 150.0
     },
     {
@@ -55,7 +55,7 @@
       "name": "Frozen @dataclass CLI Hydration",
       "short_label": "Frozen @dataclass Run",
       "category": "Runtime",
-      "description": "End-to-end `cli.run([...])` building a `@dataclass(frozen=True, slots=True)` command payload.",
+      "description": "End-to-end `cli([...])` building a `@dataclass(frozen=True, slots=True)` command payload.",
       "max_median_us": 150.0
     },
     {
@@ -63,7 +63,7 @@
       "name": "Recursive @dataclass Unpacking",
       "short_label": "Recursive @dataclass Run",
       "category": "Runtime",
-      "description": "End-to-end `cli.run([...])` building nested `@dataclass` parameters with auto-prefixing and optional `| None` activation.",
+      "description": "End-to-end `cli([...])` building nested `@dataclass` parameters with auto-prefixing and optional `| None` activation.",
       "max_median_us": 250.0
     },
     {
@@ -146,9 +146,9 @@
       "has_slots": true
     },
     {
-      "struct_name": "DataclassTree",
+      "struct_name": "DataclassBinding",
       "module_name": "clio.docstr",
-      "role": "Disambiguated recursive `@dataclass` blueprint with prefix/optional metadata",
+      "role": "Pre-computed recursive `@dataclass` field binding for CLI hydration",
       "size_bytes": 96,
       "unslotted_size_bytes": 344,
       "is_frozen": true,
@@ -157,17 +157,8 @@
     {
       "struct_name": "CompiledSpecs",
       "module_name": "clio.docstr",
-      "role": "Unified compiled parameter specs and unpacked `@dataclass` trees",
+      "role": "Unified compiled parameter specs and unpacked `@dataclass` bindings",
       "size_bytes": 104,
-      "unslotted_size_bytes": 344,
-      "is_frozen": true,
-      "has_slots": true
-    },
-    {
-      "struct_name": "DocstringSpec",
-      "module_name": "clio.docstr",
-      "role": "Parsed docstring summary, body, and parameter map",
-      "size_bytes": 72,
       "unslotted_size_bytes": 344,
       "is_frozen": true,
       "has_slots": true
@@ -209,15 +200,6 @@
       "has_slots": true
     },
     {
-      "struct_name": "DataclassBinding",
-      "module_name": "clio.plan",
-      "role": "Pre-computed recursive @dataclass field binding for CLI hydration",
-      "size_bytes": 96,
-      "unslotted_size_bytes": 344,
-      "is_frozen": true,
-      "has_slots": true
-    },
-    {
       "struct_name": "CallPlan",
       "module_name": "clio.plan",
       "role": "Pre-compiled sync/async dispatch plan replacing inspect.signature()",
@@ -249,6 +231,15 @@
       "module_name": "clio.cli",
       "role": "Immutable root CLI configuration and behavior flags",
       "size_bytes": 104,
+      "unslotted_size_bytes": 344,
+      "is_frozen": true,
+      "has_slots": true
+    },
+    {
+      "struct_name": "ProgressConfig",
+      "module_name": "clio.progress",
+      "role": "Bar glyphs, width, styles, and cadence settings for zero-thread Progress",
+      "size_bytes": 96,
       "unslotted_size_bytes": 344,
       "is_frozen": true,
       "has_slots": true

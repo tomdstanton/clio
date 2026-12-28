@@ -137,19 +137,21 @@ def test_docstring_section_parser_google_numpy_fences_and_precedence() -> None:
         "    # Note: keep this colon inside the fence\n    Args:\n    mytool run input.tsv\n    ```\n\n"
         "See Also:\n    `mytool inspect` for schema checks.\n\nReferences:\n    RFC 8259.\n"
     )
-    spec = DocstringParser.inspect(google_fn)
-    assert spec.description == "Run a streaming pipeline."
-    assert spec.sections["notes"] == "Input is read lazily."
-    assert spec.sections["tips"] == "Pipe directly from `gzip -dc`."
-    assert spec.sections["important"] == "Requires UTF-8 input."
-    assert spec.sections["warnings"] == "Overwrites existing output files."
+    with pytest.raises(TypeError, match="cannot be instantiated"):
+        DocstringParser()
+
+    g_desc, _ = DocstringParser.parse_description(google_fn)
+    g_sec = DocstringParser.parse_sections(google_fn)
+    assert g_desc == "Run a streaming pipeline."
+    assert g_sec["notes"] == "Input is read lazily."
+    assert g_sec["tips"] == "Pipe directly from `gzip -dc`."
+    assert g_sec["important"] == "Requires UTF-8 input."
+    assert g_sec["warnings"] == "Overwrites existing output files."
     assert (
-        "# Note: keep this colon inside the fence" in spec.examples and "Args:\nmytool run input.tsv" in spec.examples
+        "# Note: keep this colon inside the fence" in g_sec["examples"]
+        and "Args:\nmytool run input.tsv" in g_sec["examples"]
     )
-    assert (
-        spec.sections["see_also"] == "`mytool inspect` for schema checks."
-        and spec.sections["references"] == "RFC 8259."
-    )
+    assert g_sec["see_also"] == "`mytool inspect` for schema checks." and g_sec["references"] == "RFC 8259."
 
     def numpy_fn(x: int = 1) -> int:
         return x
@@ -159,13 +161,11 @@ def test_docstring_section_parser_google_numpy_fences_and_precedence() -> None:
         "Notes\n-----\nUses deterministic ordering.\n\nWarnings\n--------\nExperimental flag.\n\n"
         "Examples\n--------\n~~~\nNotes:\nnp-tool 42\n~~~\n\nReferences\n----------\nKnuth TAOCP.\n"
     )
-    np_spec = DocstringParser.inspect(numpy_fn)
-    assert (
-        np_spec.description == "NumPy documented command."
-        and np_spec.sections["notes"] == "Uses deterministic ordering."
-    )
-    assert np_spec.sections["warnings"] == "Experimental flag." and "Notes:\nnp-tool 42" in np_spec.examples
-    assert np_spec.sections["references"] == "Knuth TAOCP."
+    np_desc, _ = DocstringParser.parse_description(numpy_fn)
+    np_sec = DocstringParser.parse_sections(numpy_fn)
+    assert np_desc == "NumPy documented command." and np_sec["notes"] == "Uses deterministic ordering."
+    assert np_sec["warnings"] == "Experimental flag." and "Notes:\nnp-tool 42" in np_sec["examples"]
+    assert np_sec["references"] == "Knuth TAOCP."
 
     class PrecedenceCmd(Command):
         def __call__(self) -> None:

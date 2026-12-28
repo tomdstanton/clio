@@ -38,12 +38,12 @@ def test_version_flag_and_package_meta_emit_resolution(
 ) -> None:
     cli_with_ver = Cli(prog="mytool", version="0.5.0", commands=[SimpleLeaf])
     with pytest.raises(SystemExit) as exc_info:
-        cli_with_ver.run(["--version"])
+        cli_with_ver(["--version"])
     assert exc_info.value.code == 0 and "mytool 0.5.0" in capsys.readouterr().out
 
     cli_no_ver = Cli(prog="mytool", commands=[SimpleLeaf])
     with pytest.raises(SystemExit) as exc_info:
-        cli_no_ver.run(["-v"])
+        cli_no_ver(["-v"])
     assert exc_info.value.code == 2
     capsys.readouterr()
 
@@ -69,10 +69,10 @@ def test_version_flag_and_package_meta_emit_resolution(
 
     app = Cli(prog="pyclio", commands=[Info], enable_agent_flags=True)
     with pytest.raises(SystemExit) as ver_exc:
-        app.run(["--version"])
+        app(["--version"])
     assert ver_exc.value.code == 0 and f"pyclio {payload['version']}" in capsys.readouterr().out
 
-    res = app.run(["info", "--json"])
+    res = app(["info", "--json"])
     assert isinstance(res, AgentResult) and res.ok is True and res.messages == ()
     raw_json = json.loads(capsys.readouterr().out)
     assert raw_json["ok"] is True and raw_json["messages"] == [] and raw_json["result"]["name"] == "pyclio"
@@ -82,12 +82,14 @@ def test_importlib_metadata_auto_populates_cli(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app = Cli.from_package("pytest", commands=[SimpleLeaf])
+    app = Cli(package="pytest", commands=[SimpleLeaf])
     assert app.config.prog == "pytest" and app.config.version is not None
     assert isinstance(app.config.package_meta, PackageMeta) and app.config.package_meta.name == "pytest"
+    assert PackageMeta.emit("nonexistent-package-xyz-999")["version"] == ""
+    capsys.readouterr()
 
     with pytest.raises(SystemExit) as exc_info:
-        app.run(["--version"])
+        app(["--version"])
     assert exc_info.value.code == 0 and f"pytest {app.config.version}" in capsys.readouterr().out
 
     assert PackageMeta.resolve("nonexistent-package-xyz-999") is None
@@ -115,11 +117,11 @@ def test_error_trapping_signals_files_and_logging(
 
     cli = Cli(prog="mytool", catch_exceptions=(CustomDomainError,), commands=[FailingCommand])
     with pytest.raises(SystemExit) as exc_info:
-        cli.run(["fail", "--mode", "cli"])
+        cli(["fail", "--mode", "cli"])
     assert exc_info.value.code == 42 and "❌ Custom CLI failure" in capsys.readouterr().err
 
     with pytest.raises(SystemExit) as exc_info:
-        cli.run(["fail", "--mode", "domain"])
+        cli(["fail", "--mode", "domain"])
     assert exc_info.value.code == 1 and "❌ Database connection dropped" in capsys.readouterr().err
 
     for exc_cls, snippet in (
@@ -169,7 +171,7 @@ def test_single_command_hybrid_routing_and_empty_cli(
         def __call__(self, text: str, *, times: Annotated[int, Arg(short="-t")] = 1) -> str:
             return " ".join([text] * times)
 
-    assert SingleEcho.run(["hi", "-t", "3"]) == "hi hi hi"
+    assert Cli(command=SingleEcho)(["hi", "-t", "3"]) == "hi hi hi"
 
     single_cli = Cli(
         prog="echoctl",
@@ -185,11 +187,11 @@ def test_single_command_hybrid_routing_and_empty_cli(
 
     for eager in (["--help"], ["--version"], ["--schema"], ["--help-md"], ["--skill"]):
         with pytest.raises(SystemExit) as e_exc:
-            single_cli.run(eager)
+            single_cli(eager)
         assert e_exc.value.code == 0
         capsys.readouterr()
 
-    dry = single_cli.run(["hello", "-t", "2", "--dry-run"])
+    dry = single_cli(["hello", "-t", "2", "--dry-run"])
     assert isinstance(dry, AgentResult) and dry.arguments == {"text": "hello", "times": 2}
     capsys.readouterr()
 
@@ -215,12 +217,13 @@ def test_single_command_hybrid_routing_and_empty_cli(
         def __call__(self, port: int = 8080) -> str:
             return f"serving:{port}"
 
-    hybrid_cli = Cli(prog="svc", commands=[ServiceHybrid])
-    assert hybrid_cli.run(["service", "--port", "9000"]) == "serving:9000"
-    assert hybrid_cli.run(["service", "status"]) == "healthy"
+    hybrid_cli = Cli(prog="svc").add_command(ServiceHybrid, SimpleLeaf)
+    assert hybrid_cli(["service", "--port", "9000"]) == "serving:9000"
+    assert hybrid_cli(["service", "status"]) == "healthy"
+    assert hybrid_cli(["leaf", "--name", "cli"]) == "hi cli"
 
     empty_cli = Cli(prog="empty")
-    assert empty_cli.run([]) is None
+    assert empty_cli([]) is None
     assert "usage: empty" in Colors.strip_ansi(capsys.readouterr().out)
 
     class CustomCli(Cli):
@@ -290,13 +293,13 @@ def test_tty_guards_declarative_and_dynamic(
     # Eager flags and --dry-run bypass TTY guards even on live TTYs
     for argv in (["pipe", "--help"], ["pipe", "--schema"]):
         with pytest.raises(SystemExit) as eager_exc:
-            cli.run(argv)
+            cli(argv)
         assert eager_exc.value.code == 0
-    dry_res = cli.run(["pipe", "--dry-run", "--json"])
+    dry_res = cli(["pipe", "--dry-run", "--json"])
     assert isinstance(dry_res, AgentResult) and dry_res.dry_run is True
 
     # Explicit non-sentinel paths succeed even on TTYs, and inactive optional dataclass does not block
-    assert cli.run(["pipe", "a.bacz", "-o", "out.bacz"]) == {
+    assert cli(["pipe", "a.bacz", "-o", "out.bacz"]) == {
         "inputs": [Path("a.bacz")],
         "output": Path("out.bacz"),
         "export": None,
@@ -304,14 +307,14 @@ def test_tty_guards_declarative_and_dynamic(
 
     # Stdin TTY guard blocks default "-" (exit 2 + usage)
     with pytest.raises(SystemExit) as in_exc:
-        cli.run(["pipe", "-o", "out.bacz"])
+        cli(["pipe", "-o", "out.bacz"])
     in_err = " ".join(capsys.readouterr().err.replace("│", " ").split())
     assert in_exc.value.code == 2 and "cannot read piped input" in in_err
 
     # Stdout TTY guard blocks default "-" and "/dev/stdout"
     for out_argv in (["pipe", "a.bacz"], ["pipe", "a.bacz", "-o", "/dev/stdout"]):
         with pytest.raises(SystemExit) as out_exc:
-            cli.run(out_argv)
+            cli(out_argv)
         err_txt = " ".join(capsys.readouterr().err.replace("│", " ").split())
         assert out_exc.value.code == 2 and "refusing to write binary output" in err_txt and "-o <OUTPUT>" in err_txt
 
@@ -319,25 +322,28 @@ def test_tty_guards_declarative_and_dynamic(
     fake_out.seek(0)
     fake_out.truncate(0)
     with pytest.raises(SystemExit) as json_in_exc:
-        cli.run(["pipe", "--json"])
+        cli(["pipe", "--json"])
     json_err = json.loads(fake_out.getvalue())
     assert json_in_exc.value.code == 2 and json_err["ok"] is False and json_err["error"]["exit_code"] == 2
     monkeypatch.setattr(sys, "stdin", io.StringIO("data"))
-    json_out_res = cli.run(["pipe", "a.bacz", "--json"])
+    json_out_res = cli(["pipe", "a.bacz", "--json"])
     assert isinstance(json_out_res, AgentResult) and json_out_res.ok is True
 
     # Dynamic self.guard_tty & ScanPlan.guard_tty inside sync and async commands
+    async def _run_async_tsv(argv: list[str]) -> Any:
+        return await cli(argv)
+
     with pytest.raises(SystemExit) as dyn_exc:
-        asyncio.run(cli.run_async(["tsv", "--compress"]))
+        asyncio.run(_run_async_tsv(["tsv", "--compress"]))
     dyn_out_err = " ".join(capsys.readouterr().err.replace("│", " ").split())
     assert dyn_exc.value.code == 2 and "refusing to write binary output" in dyn_out_err
-    assert asyncio.run(cli.run_async(["tsv", "--compress", "--json"])).ok is True
+    assert asyncio.run(_run_async_tsv(["tsv", "--compress", "--json"])).ok is True
 
     monkeypatch.setattr(sys, "stdin", FakeTTY())
     fake_out.seek(0)
     fake_out.truncate(0)
     with pytest.raises(SystemExit) as dyn_in_exc:
-        cli.run(["tsv", "--fail-stdin", "--json"])
+        cli(["tsv", "--fail-stdin", "--json"])
     dyn_err = json.loads(fake_out.getvalue())
     assert dyn_in_exc.value.code == 2 and dyn_err["messages"] == [{"level": "stdout", "text": "before-fail"}]
     ScanPlan.guard_tty("stdout", Path("out.bin"))

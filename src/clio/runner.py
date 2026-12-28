@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Never, Self, final
 
-from clio.agent import AgentErrorSpec, AgentResult, StreamIO
+from clio.agent import AgentResult, StreamIO
 from clio.arg import Arg, ParameterSpec
 from clio.cli import Cli, PackageMeta
 from clio.color import Colors
@@ -374,114 +374,83 @@ class Runner:
                     ) from exc
                 traversed = f"{traversed}:{part}" if traversed == spec.module_or_path else f"{traversed}.{part}"
 
+            resolved_cmd: CommandTarget | None = None
+            default_prog: str | None = None
+
             if isinstance(parent_obj, type):
                 static_attr = inspect.getattr_static(parent_obj, last_part, None)
                 if inspect.isfunction(static_attr):
                     method_cmd = Command.from_method(parent_obj, last_part)
-                    return Cli(
-                        prog=prog or method_cmd.name,
-                        command=method_cmd,
-                        catch_exceptions=(Exception,),
-                        enable_agent_flags=enable_agent_flags,
-                        agent_mode=agent_mode,
-                    )
+                    resolved_cmd, default_prog = method_cmd, method_cmd.name
 
-            if isinstance(cur, Cli):
-                return cls._upgrade_existing_cli(
-                    cur,
-                    prog=prog,
-                    enable_agent_flags=enable_agent_flags,
-                    agent_mode=agent_mode,
-                )
-
-            if isinstance(cur, BaseCommand):
-                return Cli(
-                    prog=prog or cur.name or spec.symbol.rsplit(".", 1)[-1],
-                    command=cur,
-                    catch_exceptions=(Exception,),
-                    enable_agent_flags=enable_agent_flags,
-                    agent_mode=agent_mode,
-                )
-
-            if isinstance(cur, type):
-                if issubclass(cur, Cli):
+            if resolved_cmd is None:
+                if isinstance(cur, Cli):
                     return cls._upgrade_existing_cli(
-                        cur(),
+                        cur,
                         prog=prog,
                         enable_agent_flags=enable_agent_flags,
                         agent_mode=agent_mode,
                     )
-                if (embedded := cls._find_embedded_cli(cur)) is not None:
-                    return cls._upgrade_existing_cli(
-                        embedded,
-                        prog=prog,
-                        enable_agent_flags=enable_agent_flags,
-                        agent_mode=agent_mode,
-                    )
-                if issubclass(cur, BaseCommand):
-                    if inspect.isabstract(cur):
-                        raise CliError(f"Target command class {cur.__name__!r} is abstract.", exit_code=2)
-                    return Cli(
-                        prog=prog,
-                        command=cur,
-                        catch_exceptions=(Exception,),
-                        enable_agent_flags=enable_agent_flags,
-                        agent_mode=agent_mode,
-                    )
-                if dataclasses.is_dataclass(cur):
-                    dc_handler = None if DocstringParser.has_custom_call(cur) else cls._identity_handler
-                    dc_cmd = Command.from_dataclass(cur, handler=dc_handler)
-                    return Cli(
-                        prog=prog or dc_cmd.name,
-                        command=dc_cmd,
-                        catch_exceptions=(Exception,),
-                        enable_agent_flags=enable_agent_flags,
-                        agent_mode=agent_mode,
-                    )
-                if BaseCommand.is_static_namespace(cur):
-                    ns_group = CommandGroup.from_namespace(cur)
-                    return Cli(
-                        prog=prog or ns_group.name,
-                        command=ns_group,
-                        catch_exceptions=(Exception,),
-                        enable_agent_flags=enable_agent_flags,
-                        agent_mode=agent_mode,
-                    )
-                if DocstringParser.has_custom_call(cur):
-                    try:
-                        callable_inst = cur()
-                    except TypeError as exc:
+
+                if isinstance(cur, BaseCommand):
+                    resolved_cmd, default_prog = cur, cur.name or spec.symbol.rsplit(".", 1)[-1]
+                elif isinstance(cur, type):
+                    if issubclass(cur, Cli):
+                        return cls._upgrade_existing_cli(
+                            cur(),
+                            prog=prog,
+                            enable_agent_flags=enable_agent_flags,
+                            agent_mode=agent_mode,
+                        )
+                    if (embedded := cls._find_embedded_cli(cur)) is not None:
+                        return cls._upgrade_existing_cli(
+                            embedded,
+                            prog=prog,
+                            enable_agent_flags=enable_agent_flags,
+                            agent_mode=agent_mode,
+                        )
+                    if issubclass(cur, BaseCommand):
+                        if inspect.isabstract(cur):
+                            raise CliError(f"Target command class {cur.__name__!r} is abstract.", exit_code=2)
+                        resolved_cmd = cur
+                    elif dataclasses.is_dataclass(cur):
+                        dc_handler = None if DocstringParser.has_custom_call(cur) else cls._identity_handler
+                        dc_cmd = Command.from_dataclass(cur, handler=dc_handler)
+                        resolved_cmd, default_prog = dc_cmd, dc_cmd.name
+                    elif BaseCommand.is_static_namespace(cur):
+                        ns_group = CommandGroup.from_namespace(cur)
+                        resolved_cmd, default_prog = ns_group, ns_group.name
+                    elif DocstringParser.has_custom_call(cur):
+                        try:
+                            callable_inst = cur()
+                        except TypeError as exc:
+                            raise CliError(
+                                f"Callable class {cur.__name__!r} requires constructor arguments; "
+                                f"decorate it with @dataclass or target a specific method.",
+                                exit_code=2,
+                            ) from exc
+                        fn_cmd = Command.from_function(callable_inst.__call__, name=cur.__name__.lower())
+                        resolved_cmd, default_prog = fn_cmd, fn_cmd.name
+                    else:
                         raise CliError(
-                            f"Callable class {cur.__name__!r} requires constructor arguments; "
-                            f"decorate it with @dataclass or target a specific method.",
+                            f"Target class {cur.__name__!r} is not a Command, @dataclass, static namespace, or callable class.",
                             exit_code=2,
-                        ) from exc
-                    fn_cmd = Command.from_function(callable_inst.__call__, name=cur.__name__.lower())
-                    return Cli(
-                        prog=prog or fn_cmd.name,
-                        command=fn_cmd,
-                        catch_exceptions=(Exception,),
-                        enable_agent_flags=enable_agent_flags,
-                        agent_mode=agent_mode,
+                        )
+                elif callable(cur):
+                    fn_cmd = Command.from_function(cur)
+                    resolved_cmd, default_prog = fn_cmd, fn_cmd.name
+                else:
+                    raise CliError(
+                        f"Target '{spec.module_or_path}:{spec.symbol}' resolved to non-callable object {cur!r}.",
+                        exit_code=2,
                     )
-                raise CliError(
-                    f"Target class {cur.__name__!r} is not a Command, @dataclass, static namespace, or callable class.",
-                    exit_code=2,
-                )
 
-            if callable(cur):
-                fn_cmd = Command.from_function(cur)
-                return Cli(
-                    prog=prog or fn_cmd.name,
-                    command=fn_cmd,
-                    catch_exceptions=(Exception,),
-                    enable_agent_flags=enable_agent_flags,
-                    agent_mode=agent_mode,
-                )
-
-            raise CliError(
-                f"Target '{spec.module_or_path}:{spec.symbol}' resolved to non-callable object {cur!r}.",
-                exit_code=2,
+            return Cli(
+                prog=prog or default_prog,
+                command=resolved_cmd,
+                catch_exceptions=(Exception,),
+                enable_agent_flags=enable_agent_flags,
+                agent_mode=agent_mode,
             )
 
         cli_instances: dict[str, Cli] = {
@@ -536,7 +505,11 @@ class Runner:
         enable_agent_flags: bool = True,
         agent_mode: bool | None = None,
     ) -> Any:
-        r"""Build a [`Cli`][clio.cli.Cli] for `target` and run it synchronously with `args`.
+        r"""Build a [`Cli`][clio.cli.Cli] for `target` and invoke it with `args`.
+
+        Automatically adapts to the caller's execution context via [`Cli`][clio.cli.Cli]:
+        runs synchronously outside an event loop (auto-wrapping `async def` targets with `asyncio.run()`),
+        or returns a coroutine to `await` when called inside a running `asyncio` event loop.
 
         Args:
             target (str | TargetSpec): Target string (`script.py[:symbol]` or `pkg.mod[:symbol]`) or `TargetSpec`.
@@ -546,7 +519,8 @@ class Runner:
             agent_mode (bool | None): Override `CLIO_AGENT` compact output mode detection.
 
         Returns:
-            Any: Return value produced by executing the target command.
+            Any: Return value produced by executing the target command, or a coroutine when called
+                inside a running `asyncio` event loop.
         """
         cli = cls.build_cli(
             target,
@@ -554,37 +528,7 @@ class Runner:
             enable_agent_flags=enable_agent_flags,
             agent_mode=agent_mode,
         )
-        return cli.run([] if args is None else args)
-
-    @classmethod
-    async def run_async(
-        cls,
-        target: str | TargetSpec,
-        args: Sequence[str] | None = None,
-        *,
-        prog: str | None = None,
-        enable_agent_flags: bool = True,
-        agent_mode: bool | None = None,
-    ) -> Any:
-        r"""Build a [`Cli`][clio.cli.Cli] for `target` and await it on the running event loop.
-
-        Args:
-            target (str | TargetSpec): Target string (`script.py[:symbol]` or `pkg.mod[:symbol]`) or `TargetSpec`.
-            args (Sequence[str] | None): CLI arguments to pass to the target command (defaults to `[]`).
-            prog (str | None): Override the displayed program name.
-            enable_agent_flags (bool): Enable `--json`, `--dry-run`, `--schema`, `--help-md`, and `--skill`.
-            agent_mode (bool | None): Override `CLIO_AGENT` compact output mode detection.
-
-        Returns:
-            Any: Return value produced by awaiting the target command.
-        """
-        cli = cls.build_cli(
-            target,
-            prog=prog,
-            enable_agent_flags=enable_agent_flags,
-            agent_mode=agent_mode,
-        )
-        return await cli.run_async([] if args is None else args)
+        return cli([] if args is None else args)
 
     @classmethod
     def format_help(cls, formatter: HelpFormatter = HelpFormatter.DEFAULT) -> str:
@@ -613,52 +557,25 @@ class Runner:
         command_label: str,
         json_requested: bool,
         formatter: HelpFormatter = HelpFormatter.DEFAULT,
-    ) -> None:
+    ) -> Never:
         r"""Emit a runner-level loading or argument error respecting `--json` and `CLIO_AGENT=1`."""
-        usage = Colors.strip_ansi(
+        plain_usage = Colors.strip_ansi(
             formatter.format_usage("clio", positionals=cls._POSITIONALS, has_options=True, has_subcommands=False)
         ).strip()
-        suggestions = err.suggestions if isinstance(err, ParseError) else ()
-
-        if json_requested:
-            payload = AgentResult(
-                ok=False,
-                command=command_label,
-                error=AgentErrorSpec(
-                    message=str(err),
-                    exit_code=err.exit_code,
-                    usage=usage,
-                    suggestions=suggestions,
-                ),
-            )
-            StreamIO.write_json(payload)
-            sys.exit(err.exit_code)
-
-        if AgentResult.detect_agent_mode():
-            agent_msg = f"{usage}\nclio: error: {err}"
-            if suggestions:
-                agent_msg += f"\ndid you mean: {', '.join(suggestions)}"
-            StreamIO.write_err(agent_msg)
-            sys.exit(err.exit_code)
-
-        styled_usage = formatter.format_usage(
-            "clio",
-            positionals=cls._POSITIONALS,
-            has_options=True,
-            has_subcommands=False,
-        ).rstrip("\n")
-        hint_text = Colors.muted("Try 'clio --help' for help.")
-        if formatter.should_box(agent_mode=False):
-            panel = formatter.format_error_box(str(err), suggestions=suggestions)
-            StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{panel}")
-            sys.exit(err.exit_code)
-
-        err_msg = f"{styled_usage}\n{hint_text}\n\n{Colors.style('Error:', fg=Colors.RED, bold=True)} {err}"
-        if suggestions:
-            styled = ", ".join(Colors.style(s, fg=Colors.CYAN, bold=True) for s in suggestions)
-            err_msg += f"\nDid you mean: {styled}?"
-        StreamIO.write_err(err_msg)
-        sys.exit(err.exit_code)
+        formatter.emit_error(
+            err,
+            command_label=command_label,
+            plain_usage=plain_usage,
+            styled_usage=lambda: formatter.format_usage(
+                "clio",
+                positionals=cls._POSITIONALS,
+                has_options=True,
+                has_subcommands=False,
+            ),
+            help_cmd="clio",
+            json_requested=json_requested,
+            agent_mode=AgentResult.detect_agent_mode(),
+        )
 
     @classmethod
     def main(cls, argv: Sequence[str] | None = None) -> None:
@@ -714,7 +631,7 @@ class Runner:
             raise AssertionError("unreachable") from err  # pragma: no cover
 
         try:
-            result = cli.run(target_args)
+            result = cli(target_args)
             if result is not None and not isinstance(result, AgentResult):
                 if isinstance(result, (dict, list)):
                     StreamIO.write_json(result)

@@ -70,12 +70,15 @@ def test_broken_pipe_exits_141_across_run_async_context_and_runner(
 
     for argv in (["syncpipe"], ["syncpipe", "--json"]):
         with pytest.raises(SystemExit) as exc:
-            cli.run(argv)
+            cli(argv)
         assert exc.value.code == 141
+
+    async def _run_async_pipe(args: list[str]) -> Any:
+        return await cli(args)
 
     for argv in (["asyncpipe"], ["asyncpipe", "--json"]):
         with pytest.raises(SystemExit) as exc:
-            asyncio.run(cli.run_async(argv))
+            asyncio.run(_run_async_pipe(argv))
         assert exc.value.code == 141
 
     monkeypatch.setattr(sys, "stdout", io.StringIO())
@@ -92,7 +95,7 @@ def test_broken_pipe_exits_141_across_run_async_context_and_runner(
     monkeypatch.setattr(sys, "stdout", _PipeStdout(w_fd))
     try:
         with pytest.raises(SystemExit) as fd_exc:
-            cli.run(["syncpipe"])
+            cli(["syncpipe"])
         assert fd_exc.value.code == 141
         assert os.write(w_fd, b"ok") == 2
     finally:
@@ -168,7 +171,7 @@ def test_colors_for_stream_context_and_stderr_parse_errors(monkeypatch: pytest.M
 
     cli = Cli(prog="tool", commands=[build], agent_mode=False)
     with pytest.raises(SystemExit) as p_exc:
-        cli.run(["biuld"])
+        cli(["biuld"])
     assert p_exc.value.code == 2
     parse_raw = err_parse.buffer.getvalue().decode("utf-8")
     assert "\033[" in parse_raw and "build" in Colors.strip_ansi(parse_raw)
@@ -257,7 +260,7 @@ def test_spinner_disabled_noop_and_lazy_msg_coordination(monkeypatch: pytest.Mon
 
     jcli = Cli(prog="japp", commands=[JsonCmd], enable_agent_flags=True, agent_mode=False)
     assert AgentResult.is_capturing() is False
-    jcli.run(["run", "-V", "--json"])
+    jcli(["run", "-V", "--json"])
     payload = json.loads(out_buf.buffer.getvalue().decode("utf-8"))
     assert payload["ok"] is True
     assert payload["messages"] == [{"level": "info", "text": "captured step"}]

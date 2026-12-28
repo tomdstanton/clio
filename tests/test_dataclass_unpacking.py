@@ -73,13 +73,13 @@ def test_recursive_three_level_nested_dataclass_unpacking_and_defaults(
     fn_cli = Cli(prog="recfn", command=run_fn, enable_agent_flags=True)
     # Parameter dataclass required fields without defaults become required `--flags`,
     # while here `custom_default` provides defaults for every level recursively.
-    assert fn_cli.run([]) == custom_default
-    updated = fn_cli.run(["--host", "10.0.0.9", "--token", "live-tok", "--anchor", "3:4"])
+    assert fn_cli([]) == custom_default
+    updated = fn_cli(["--host", "10.0.0.9", "--token", "live-tok", "--anchor", "3:4"])
     assert updated.service_name == "edge" and updated.net.host == "10.0.0.9"
     assert updated.net.auth.token == "live-tok" and updated.net.anchor == PointLeaf(3, 4)
 
     dc_cli = Cli(prog="recdc", command=OuterService, enable_agent_flags=True)
-    res = dc_cli.run(["api", "--host", "prod.internal", "--token", "sec", "--scopes", "r", "w", "--dry-check"])
+    res = dc_cli(["api", "--host", "prod.internal", "--token", "sec", "--scopes", "r", "w", "--dry-check"])
     assert res == {
         "service_name": "api",
         "host": "prod.internal",
@@ -88,13 +88,13 @@ def test_recursive_three_level_nested_dataclass_unpacking_and_defaults(
         "anchor": PointLeaf(0, 0),
         "dry_check": True,
     }
-    dry = dc_cli.run(["api", "--host", "dry.local", "--dry-run"])
+    dry = dc_cli(["api", "--host", "dry.local", "--dry-run"])
     assert isinstance(dry, AgentResult) and dry.arguments is not None
     assert dry.arguments["net"] == MidNetwork(host="dry.local")
     capsys.readouterr()
 
     bm_cli = Cli(prog="recbm", command=Command.from_method(OuterService, "inspect_net"))
-    assert bm_cli.run(["billing", "--host", "db.local", "--token", "t9", "--tag", "v2"]) == (
+    assert bm_cli(["billing", "--host", "db.local", "--token", "t9", "--tag", "v2"]) == (
         "billing",
         "db.local",
         "t9",
@@ -128,37 +128,37 @@ def test_optional_none_dataclass_lazy_hydration_and_conditional_required(
 
     cli = Cli(prog="conn", commands=[connect, ServerSpec], enable_agent_flags=True)
 
-    assert cli.run(["connect", "db.local"]) == ("db.local", None)
-    assert cli.run(["serverspec", "--host", "0.0.0.0"]) == ("0.0.0.0", None)
-    assert cli.run(["connect", "db.local", "--cert", "a.pem", "--key", "b.pem"]) == (
+    assert cli(["connect", "db.local"]) == ("db.local", None)
+    assert cli(["serverspec", "--host", "0.0.0.0"]) == ("0.0.0.0", None)
+    assert cli(["connect", "db.local", "--cert", "a.pem", "--key", "b.pem"]) == (
         "db.local",
         TlsConfig(cert=Path("a.pem"), key=Path("b.pem"), verify=True),
     )
-    assert cli.run(["serverspec", "--cert", "c.pem", "--key", "k.pem", "--no-verify"]) == (
+    assert cli(["serverspec", "--cert", "c.pem", "--key", "k.pem", "--no-verify"]) == (
         "localhost",
         TlsConfig(cert=Path("c.pem"), key=Path("k.pem"), verify=False),
     )
 
     with pytest.raises(SystemExit) as err_one:
-        cli.run(["connect", "db.local", "--cert", "a.pem", "--json"])
+        cli(["connect", "db.local", "--cert", "a.pem", "--json"])
     assert err_one.value.code == 2 and "--key" in json.loads(capsys.readouterr().out)["error"]["message"]
 
     with pytest.raises(SystemExit) as err_two:
-        cli.run(["connect", "db.local", "--no-verify"])
+        cli(["connect", "db.local", "--no-verify"])
     err_txt = capsys.readouterr().err
     assert err_two.value.code == 2 and "--cert" in err_txt and "--key" in err_txt
 
     monkeypatch.setenv("TEST_TLS_CERT", "env.pem")
-    assert cli.run(["connect", "db.local", "--key", "k.pem"]) == (
+    assert cli(["connect", "db.local", "--key", "k.pem"]) == (
         "db.local",
         TlsConfig(cert=Path("env.pem"), key=Path("k.pem"), verify=True),
     )
     with pytest.raises(SystemExit) as err_env:
-        cli.run(["connect", "db.local", "--json"])
+        cli(["connect", "db.local", "--json"])
     assert err_env.value.code == 2 and "--key" in json.loads(capsys.readouterr().out)["error"]["message"]
 
     with pytest.raises(SystemExit) as help_exc:
-        cli.run(["connect", "--help"])
+        cli(["connect", "--help"])
     assert help_exc.value.code == 0
     capsys.readouterr()
 
@@ -230,7 +230,7 @@ def test_collision_auto_prefix_explicit_prefix_short_drop_and_env_prefix(
         "--retry-timeout",
         "2.5",
     ]
-    assert cli.run(args) == {
+    assert cli(args) == {
         "src": DbCfg(host="db1", port=5433, pool_size=16),
         "dst": CacheCfg(host="redis1", port=6380, ttl=60),
         "retry": RetryCfg(timeout=2.5, retries=3),
@@ -254,7 +254,7 @@ def test_collision_auto_prefix_explicit_prefix_short_drop_and_env_prefix(
     p_specs = {s.name: s for s in p_cli.root_command.get_parameter_specs()}
     assert p_specs["primary_target"].is_positional and "-p" in p_specs["primary_port"].option_flags
     assert p_specs["primary_port"].arg_meta is not None and p_specs["primary_port"].arg_meta.env == "PRIMARY_PORT"
-    assert p_cli.run(["my-db", "--cache-retries", "7"]) == (
+    assert p_cli(["my-db", "--cache-retries", "7"]) == (
         ExplicitPosCfg(target="my-db", port=9090),
         RetryCfg(timeout=5.0, retries=7),
     )
@@ -320,9 +320,7 @@ def test_frozen_slotted_dataclass_command_subclass_with_parameterized_call(
             return {"artifact": artifact, "env": self.env, "threshold": eff_th, "store": self.store, "force": force}
 
     cli = Cli(prog="ship", commands=[FrozenDeployCmd], enable_agent_flags=True)
-    res = cli.run(
-        ["frozendeploycmd", "app.whl", "--env", "prod", "--threshold", "0.9", "--bucket", "releases", "--force"]
-    )
+    res = cli(["frozendeploycmd", "app.whl", "--env", "prod", "--threshold", "0.9", "--bucket", "releases", "--force"])
     assert res == {
         "artifact": Path("app.whl"),
         "env": "prod",
@@ -330,10 +328,10 @@ def test_frozen_slotted_dataclass_command_subclass_with_parameterized_call(
         "store": StoreCfg(bucket="releases", region="us-east-1"),
         "force": True,
     }
-    assert FrozenDeployCmd.run(["bundle.tar", "--region", "ap-southeast-2"])["store"] == StoreCfg(
+    assert Cli(command=FrozenDeployCmd)(["bundle.tar", "--region", "ap-southeast-2"])["store"] == StoreCfg(
         bucket="default-bucket", region="ap-southeast-2"
     )
-    dry = cli.run(["frozendeploycmd", "pkg.whl", "--bucket", "b1", "--dry-run"])
+    dry = cli(["frozendeploycmd", "pkg.whl", "--bucket", "b1", "--dry-run"])
     assert isinstance(dry, AgentResult) and dry.arguments is not None
     assert dry.arguments["store"] == StoreCfg(bucket="b1", region="us-east-1")
     assert dry.arguments["artifact"] == Path("pkg.whl")

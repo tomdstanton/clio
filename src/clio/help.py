@@ -4,13 +4,15 @@ import inspect
 import os
 import re
 import shutil
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Never
 
+from clio.agent import AgentErrorSpec, AgentMessage, AgentResult, StreamIO
 from clio.arg import ParameterSpec
 from clio.color import BoxStyle, Colors, Style
-from clio.parser import ScanPlan
+from clio.parser import CliError, ParseError, ScanPlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,13 +49,6 @@ class HelpFormatter:
     ERROR_BORDER_STYLE: ClassVar[Style] = Style(fg=Colors.RED, bold=True)
     ERROR_TITLE_STYLE: ClassVar[Style] = Style(fg=Colors.RED, bold=True)
     _FENCE_LINE_RE: ClassVar[re.Pattern[str]] = re.compile(r"^\s*(?:`{3,}|~{3,})[^`~]*$")
-    _AGENT_OPTIONS: ClassVar[tuple[tuple[str, str], ...]] = (
-        ("--json", "Emit structured JSON execution envelope"),
-        ("--dry-run", "Validate arguments and inspect resolved CallPlan without executing"),
-        ("--schema", "Print JSON Schema specification and exit"),
-        ("--help-md", "Print Markdown reference documentation and exit"),
-        ("--skill", "Print Agent SKILL.md specification and exit"),
-    )
     DEFAULT: ClassVar[HelpFormatter]
 
     max_width: int = 100
@@ -75,11 +70,10 @@ class HelpFormatter:
         Returns:
             bool: `True` when framed boxes should be rendered.
         """
-        if not self.boxed or agent_mode is True:
+        if not self.boxed:
             return False
-        if agent_mode is None and os.environ.get("CLIO_AGENT", "").strip().lower() in ("1", "true", "yes", "on"):
-            return False
-        return os.environ.get("TERM") != "dumb"
+        eff_agent = AgentResult.detect_agent_mode() if agent_mode is None else agent_mode
+        return not eff_agent and os.environ.get("TERM") != "dumb"
 
     def effective_width(self) -> int:
         r"""Compute the active output width clamped between `40` columns and `self.max_width`.
@@ -127,6 +121,68 @@ class HelpFormatter:
             border_style=self.ERROR_BORDER_STYLE,
             title_style=self.ERROR_TITLE_STYLE,
         )
+
+    def emit_error(
+        self,
+        err: CliError,
+        *,
+        command_label: str,
+        plain_usage: str,
+        styled_usage: Callable[[], str],
+        help_cmd: str,
+        json_requested: bool,
+        agent_mode: bool,
+        messages: Sequence[AgentMessage] = (),
+    ) -> Never:
+        r"""Emit a structured `--json`, compact `CLIO_AGENT`, or terminal error and exit with `err.exit_code`.
+
+        Args:
+            err (CliError): CLI or parse error to report.
+            command_label (str): Command path embedded in structured JSON envelopes.
+            plain_usage (str): Plain ANSI-free usage line for JSON and agent output.
+            styled_usage (Callable[[], str]): Zero-argument builder evaluated inside `Colors.for_stream("stderr")`.
+            help_cmd (str): Command prefix referenced in the `--help` hint.
+            json_requested (bool): Emit a JSON [`AgentResult`][clio.agent.AgentResult] error envelope to stdout.
+            agent_mode (bool): Emit compact plain-text stderr output without framed panels.
+            messages (Sequence[AgentMessage]): Captured messages to attach in `--json` mode.
+        """
+        suggestions = err.suggestions if isinstance(err, ParseError) else ()
+        if json_requested:
+            err_result = AgentResult(
+                ok=False,
+                command=command_label,
+                messages=tuple(messages),
+                error=AgentErrorSpec(
+                    message=Colors.strip_ansi(str(err)).strip(),
+                    exit_code=err.exit_code,
+                    usage=plain_usage or None,
+                    suggestions=suggestions,
+                ),
+            )
+            StreamIO.write_json(err_result)
+            sys.exit(err.exit_code)
+
+        if agent_mode:
+            display_msg = str(err)
+            if suggestions:
+                display_msg += f"\n    💡 Did you mean '{Colors.info(suggestions[0])}'?"
+            hint_line = f"    Run '{help_cmd} --help' for full help."
+            StreamIO.write_err(f"{plain_usage}\n{Colors.error('❌ Error:')} {display_msg}\n{hint_line}")
+            sys.exit(err.exit_code)
+
+        with Colors.for_stream("stderr"):
+            rendered_usage = styled_usage().rstrip("\n")
+            hint_text = Colors.muted(f"Try '{help_cmd} --help' for help.")
+            if self.should_box(agent_mode=False):
+                error_panel = self.format_error_box(str(err), suggestions=suggestions)
+                StreamIO.write_err(f"{rendered_usage}\n{hint_text}\n\n{error_panel}")
+                sys.exit(err.exit_code)
+
+            display_msg = str(err)
+            if suggestions:
+                display_msg += f"\n    💡 Did you mean '{Colors.info(suggestions[0])}'?"
+            StreamIO.write_err(f"{rendered_usage}\n{hint_text}\n\n{Colors.error('❌ Error:')} {display_msg}")
+        sys.exit(err.exit_code)
 
     def format_usage(
         self,
@@ -459,16 +515,15 @@ class HelpFormatter:
             )
 
         global_rows: list[tuple[str, str, str, str, str]] = []
-        help_flags = [f for f in ("-h", "--help") if f not in shadowed]
-        if help_flags:
-            global_rows.append(self._flag_pair_to_row(help_flags, "Show this help message and exit"))
-        verbose_flags = [f for f in ("-V", "--verbose") if f not in shadowed]
-        if verbose_flags:
-            global_rows.append(self._flag_pair_to_row(verbose_flags, "Enable verbose output/progress"))
+        for flags, desc in ScanPlan.GLOBAL_FLAG_SPECS:
+            visible = [flag for flag in flags if flag not in shadowed]
+            if visible:
+                global_rows.append(self._flag_pair_to_row(visible, desc))
         if has_version:
-            ver_flags = [f for f in ("-v", "--version") if f not in shadowed]
-            if ver_flags:
-                global_rows.append(self._flag_pair_to_row(ver_flags, "Show program's version number and exit"))
+            ver_flags, ver_desc = ScanPlan.VERSION_FLAG_SPEC
+            visible_ver = [flag for flag in ver_flags if flag not in shadowed]
+            if visible_ver:
+                global_rows.append(self._flag_pair_to_row(visible_ver, ver_desc))
 
         if global_rows:
             panels.append(
@@ -482,7 +537,9 @@ class HelpFormatter:
 
         if enable_agent_flags:
             agent_rows = [
-                self._flag_pair_to_row((flag,), desc) for flag, desc in self._AGENT_OPTIONS if flag not in shadowed
+                self._flag_pair_to_row((flag,), desc)
+                for flag, desc in ScanPlan.AGENT_FLAG_SPECS
+                if flag not in shadowed
             ]
             if agent_rows:
                 panels.append(

@@ -2,7 +2,6 @@ r"""Terminal progress spinner (`Spinner`, `SpinnerConfig`) supporting `with`, `a
 
 import functools
 import inspect
-import os
 import sys
 import threading
 import time
@@ -152,16 +151,6 @@ class Spinner:
     def _resolve_stream(self) -> IO[Any]:
         return sys.stderr if self._stream is None else self._stream
 
-    def _is_interactive_tty(self, stream: IO[Any]) -> bool:
-        if AgentResult.is_capturing():
-            return False
-        is_agent = AgentResult.detect_agent_mode() if self._agent_mode is None else self._agent_mode
-        if is_agent:
-            return False
-        if os.environ.get("TERM") == "dumb":
-            return False
-        return hasattr(stream, "isatty") and stream.isatty()
-
     @classmethod
     def write_err_line(cls, text: str) -> None:
         r"""Write a diagnostic line to `sys.stderr`, coordinating with any active `Progress` or `Spinner`.
@@ -265,7 +254,7 @@ class Spinner:
         self._explicit_outcome = None
         self._paused_count = 0
         stream = self._resolve_stream()
-        self._interactive = self._is_interactive_tty(stream)
+        self._interactive = StreamIO.is_interactive(stream, agent_mode=self._agent_mode)
 
         if self._interactive:
             with self._lock:

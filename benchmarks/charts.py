@@ -252,7 +252,7 @@ class BenchmarkCharts:
 
     @classmethod
     def footprints_table_md(cls, assets_dir: Path | None = None) -> str:
-        """Render the 21-dataclass frozen slotted memory footprint Markdown table."""
+        """Render the 20-dataclass frozen slotted memory footprint Markdown table."""
         footprints = cls._load_json("summary.json", assets_dir).get("footprints", ())
         rows = []
         for fp in footprints:

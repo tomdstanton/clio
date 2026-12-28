@@ -28,7 +28,7 @@ class TestDocsBenchmarks:
         summary = json.loads((ASSETS_DIR / "summary.json").read_text(encoding="utf-8"))
         assert len(bench.get("benchmarks", ())) == 12
         assert len(summary.get("cases", ())) == 12
-        assert len(summary.get("footprints", ())) == 21
+        assert len(summary.get("footprints", ())) == 20
         for fp in summary["footprints"]:
             assert fp["is_frozen"] is True and fp["has_slots"] is True
             assert int(fp["unslotted_size_bytes"]) > int(fp["size_bytes"])

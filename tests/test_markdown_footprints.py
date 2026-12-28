@@ -5,15 +5,16 @@ from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal
 
+from clio.agent import AgentErrorSpec, AgentMessage, AgentResult
 from clio.arg import Arg, ParameterSpec
 from clio.cli import Cli, CliConfig, PackageMeta
 from clio.color import BoxStyle, Colors, Style
 from clio.command import Command, CommandGroup
-from clio.docstr import DocstringSpec
+from clio.docstr import CompiledSpecs, DataclassBinding
 from clio.help import HelpFormatter
 from clio.markdown import MarkdownWriter
 from clio.parser import OptionBinding, ScanPlan, ScanResult
-from clio.plan import CallPlan, CommandSpec, DataclassBinding
+from clio.plan import CallPlan, CommandSpec
 from clio.progress import ProgressConfig
 from clio.runner import TargetSpec
 from clio.spinner import SpinnerConfig
@@ -132,13 +133,16 @@ def test_zero_dependency_markdown_documentation_generation() -> None:
 
 
 def test_all_specs_are_frozen_and_slotted() -> None:
-    """Verify all 16 core clio specification dataclasses are frozen, slotted, and compact."""
+    """Verify all 20 public clio specification dataclasses are frozen and slotted, and Cli uses __slots__."""
 
     @dataclass(frozen=True, slots=True)
     class SampleCfg:
         name: ClassVar[str] = "cfg"
         host: str = "localhost"
 
+    agent_msg = AgentMessage(level="stdout", text="ok")
+    agent_err = AgentErrorSpec(message="bad flag", exit_code=2, suggestions=("--workers",))
+    agent_res = AgentResult(ok=True, command="deploy", result={"ok": True}, messages=(agent_msg,))
     arg_meta = Arg(short="-w", help="Workers.", metavar="N")
     param_spec = ParameterSpec(
         name="workers",
@@ -147,12 +151,6 @@ def test_all_specs_are_frozen_and_slotted() -> None:
         docstring="Workers.",
         is_optional=True,
         arg_meta=arg_meta,
-    )
-    doc_spec = DocstringSpec(
-        description="Deploy.",
-        help_text="Deploy.",
-        parameters={"workers": "Workers."},
-        specs=(param_spec,),
     )
     opt_binding = OptionBinding(spec=param_spec, implicit_bool=None)
     scan_plan = ScanPlan.compile((param_spec,))
@@ -164,6 +162,7 @@ def test_all_specs_are_frozen_and_slotted() -> None:
         field_map=(("host", "host"),),
         is_positional_only=False,
     )
+    compiled_specs = CompiledSpecs(specs=(param_spec,), kw_params=("workers",), dc_bindings=(dc_binding,))
     call_plan = CallPlan(
         has_custom_call=True,
         is_async=False,
@@ -180,7 +179,7 @@ def test_all_specs_are_frozen_and_slotted() -> None:
         aliases=(),
         description="Deploy.",
         help_text="Deploy.",
-        docstring_spec=doc_spec,
+        specs=(param_spec,),
         call_plan=call_plan,
         scan_plan=scan_plan,
     )
@@ -188,14 +187,17 @@ def test_all_specs_are_frozen_and_slotted() -> None:
     cli_cfg = CliConfig(prog="clio", version="0.1.0", formatter=help_fmt, package_meta=pkg_meta)
 
     instances: tuple[tuple[object, str], ...] = (
+        (agent_msg, "clio.agent"),
+        (agent_err, "clio.agent"),
+        (agent_res, "clio.agent"),
         (arg_meta, "clio.arg"),
         (param_spec, "clio.arg"),
-        (doc_spec, "clio.docstr"),
+        (dc_binding, "clio.docstr"),
+        (compiled_specs, "clio.docstr"),
         (opt_binding, "clio.parser"),
         (scan_plan, "clio.parser"),
         (scan_result, "clio.parser"),
         (help_fmt, "clio.help"),
-        (dc_binding, "clio.plan"),
         (call_plan, "clio.plan"),
         (cmd_spec, "clio.plan"),
         (pkg_meta, "clio.cli"),
@@ -207,7 +209,8 @@ def test_all_specs_are_frozen_and_slotted() -> None:
         (Style(fg=Colors.BRIGHT_CYAN, bold=True), "clio.color"),
     )
 
-    assert len(instances) == 17
+    assert len(instances) == 20
+    assert not hasattr(Cli(prog="slotcheck"), "__dict__")
     for instance, expected_mod in instances:
         cls = type(instance)
         assert cls.__module__ == expected_mod

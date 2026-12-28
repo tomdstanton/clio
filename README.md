@@ -1,5 +1,5 @@
 <div align="center">
-  <img alt="clio" src="docs/assets/logo.svg" width="557" height="150">
+  <img alt="clio" src="https://raw.githubusercontent.com/tomdstanton/clio/main/docs/assets/logo.svg" width="557" height="150">
   <p><b>Fast, lightweight, agent-native CLI framework for modern Python</b></p>
   <p>
     <a href="https://github.com/tomdstanton/clio/actions/workflows/ci.yml"><img

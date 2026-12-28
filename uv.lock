@@ -706,6 +706,9 @@ test = [
 typing = [
     { name = "pytest" },
     { name = "pytest-benchmark" },
+    { name = "pytest-cov" },
+    { name = "pytest-testmon" },
+    { name = "pytest-xdist" },
     { name = "ty" },
     { name = "xy" },
 ]
@@ -749,6 +752,9 @@ test = [
 typing = [
     { name = "pytest", specifier = ">=8.0.0" },
     { name = "pytest-benchmark", specifier = ">=5.1.0" },
+    { name = "pytest-cov", specifier = ">=7.1.0" },
+    { name = "pytest-testmon", specifier = ">=2.1.0" },
+    { name = "pytest-xdist" },
     { name = "ty" },
     { name = "xy", specifier = ">=0.0.11" },
 ]

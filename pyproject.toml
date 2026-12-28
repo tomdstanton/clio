@@ -9,8 +9,19 @@ authors = [
     { name = "Tom Stanton", email = "tomdstanton@gmail.com" },
 ]
 requires-python = ">=3.14"
+keywords = [
+    "cli",
+    "command-line",
+    "argparse",
+    "dataclass",
+    "type-hints",
+    "terminal",
+    "json-schema",
+    "agent",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
@@ -19,6 +30,9 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Software Development :: User Interfaces",
+    "Topic :: Terminals",
     "Typing :: Typed",
 ]
 dependencies = []
@@ -42,8 +56,7 @@ test = [
     "pytest-cov>=7.1.0",
 ]
 typing = [
-    "pytest>=8.0.0",
-    "pytest-benchmark>=5.1.0",
+    { include-group = "test" },
     "ty",
     "xy>=0.0.11",
 ]
@@ -71,10 +84,20 @@ requires = ["hatchling", "hatch-vcs"]
 
 [tool.hatch.version]
 source = "vcs"
-fallback-version = "0.1.0"
+fallback-version = "0.0.0"
 
 [tool.hatch.build.hooks.vcs]
 version-file = "src/clio/_version.py"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src/clio",
+    "tests",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "pyproject.toml",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/clio"]

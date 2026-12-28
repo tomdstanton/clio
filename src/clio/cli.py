@@ -4,12 +4,10 @@ import asyncio
 import importlib.metadata
 import inspect
 import io
-import numbers
 import os
 import sys
 import types
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import IO, Any, ClassVar, Never, Self
 
@@ -518,6 +516,7 @@ class Cli:
         config: SpinnerConfig = SpinnerConfig.DEFAULT,
         stream: IO[Any] | None = None,
         show_elapsed: bool = True,
+        enabled: bool = True,
     ) -> Spinner:
         r"""Create a progress [`Spinner`][clio.spinner.Spinner] that inherits this CLI's `agent_mode` setting.
 
@@ -526,6 +525,7 @@ class Cli:
             config (SpinnerConfig): Animation frames, speed, and completion symbols.
             stream (IO[Any] | None): Output stream to write to (defaults to `sys.stderr`).
             show_elapsed (bool): Append elapsed seconds when the spinner finishes.
+            enabled (bool): When `False`, returns a silent no-op spinner (safe `.update()`, zero output).
 
         Returns:
             Spinner: Ready-to-use context manager and decorator spinner.
@@ -536,6 +536,7 @@ class Cli:
             stream=stream,
             agent_mode=self._agent_mode_override,
             show_elapsed=show_elapsed,
+            enabled=enabled,
         )
 
     def format_usage(self) -> str:
@@ -775,28 +776,32 @@ class Cli:
             sys.exit(err.exit_code)
 
         cmd_path_str = err.command_path or self.prog
-        display_msg = str(err)
-        if err.suggestions:
-            display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
         if self.agent_mode:
+            display_msg = str(err)
+            if err.suggestions:
+                display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
             usage_line = err.usage or Colors.strip_ansi(self.format_usage()).strip()
             hint_line = f"    Run '{cmd_path_str} --help' for full help."
             StreamIO.write_err(f"{usage_line}\n{Colors.error('❌ Error:')} {display_msg}\n{hint_line}")
             sys.exit(err.exit_code)
 
-        styled_usage = (
-            self.format_usage().rstrip("\n")
-            if (target_cmd is None or is_single_root)
-            else target_cmd.format_usage(prog_prefix=prog_prefix).rstrip("\n")
-        )
-        fmt = self.config.formatter
-        hint_text = Colors.muted(f"Try '{cmd_path_str} --help' for help.")
-        if fmt.should_box(agent_mode=False):
-            error_panel = fmt.format_error_box(str(err), suggestions=err.suggestions)
-            StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{error_panel}")
-            sys.exit(err.exit_code)
+        with Colors.for_stream("stderr"):
+            styled_usage = (
+                self.format_usage().rstrip("\n")
+                if (target_cmd is None or is_single_root)
+                else target_cmd.format_usage(prog_prefix=prog_prefix).rstrip("\n")
+            )
+            fmt = self.config.formatter
+            hint_text = Colors.muted(f"Try '{cmd_path_str} --help' for help.")
+            if fmt.should_box(agent_mode=False):
+                error_panel = fmt.format_error_box(str(err), suggestions=err.suggestions)
+                StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{error_panel}")
+                sys.exit(err.exit_code)
 
-        StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{Colors.error('❌ Error:')} {display_msg}")
+            display_msg = str(err)
+            if err.suggestions:
+                display_msg += f"\n    💡 Did you mean '{Colors.info(err.suggestions[0])}'?"
+            StreamIO.write_err(f"{styled_usage}\n{hint_text}\n\n{Colors.error('❌ Error:')} {display_msg}")
         sys.exit(err.exit_code)
 
     _AGENT_EAGER_MAP: ClassVar[Mapping[str, EagerAction]] = {
@@ -1280,133 +1285,33 @@ class Cli:
                 handle.close()
         self._open_handles.clear()
 
-    def is_tty_stderr(self) -> bool:
-        r"""Return `True` when `stderr` is a live TTY and neither agent nor `--json` capture mode is active.
+    def msg(self, msg: str | Callable[[], str] | None) -> None:
+        r"""Write a status message to standard error when verbose mode (`-V` / `--verbose`) is active.
 
-        Returns:
-            bool: `True` if interactive ANSI progress and colors are safe on `stderr`.
-        """
-        return not self.agent_mode and not AgentResult.is_capturing() and StreamIO.is_tty("stderr")
-
-    @contextmanager
-    def stderr_color(self) -> Generator[None]:
-        r"""Temporarily enable ANSI colors for live TTY `stderr` output even when `stdout` is piped.
-
-        Respects `NO_COLOR` and `TERM=dumb`, and always restores the previous `Colors.ENABLED` state.
-
-        Yields:
-            None: Active context with `stderr`-appropriate `Colors.ENABLED`.
-        """
-        prev = Colors.ENABLED
-        if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
-            Colors.ENABLED = False
-        elif not prev and self.is_tty_stderr():
-            Colors.ENABLED = True
-        try:
-            yield
-        finally:
-            Colors.ENABLED = prev
-
-    def emit_step(
-        self,
-        step: str,
-        elapsed_s: float,
-        metrics: Mapping[str, Any] | None = None,
-        *,
-        prefix: str | None = None,
-    ) -> None:
-        r"""Emit an aligned verbose pipeline step line to `stderr` (or the active `--json` sink).
+        Accepts either a string or a zero-argument callable (`lambda: ...`) evaluated only when
+        verbose mode is active. Lazy callables run inside [`Colors.for_stream`][clio.color.Colors.for_stream]
+        for `"stderr"` (unless agent mode or `--json` capture is active), and output coordinates
+        automatically with any active [`Spinner`][clio.spinner.Spinner] on `stderr`.
 
         Args:
-            step (str): Step name (such as `"filter"`, `"download"`, or `"align"`).
-            elapsed_s (float): Step duration in seconds (`< 1.0` formatted in `ms`, otherwise `s`).
-            metrics (Mapping[str, Any] | None): Optional key-value counters formatted with thousands commas for integers.
-            prefix (str | None): Optional command prefix rendered as `"{prefix} · {step}"` for piped multi-stage runs.
+            msg (str | Callable[[], str] | None): Message text or zero-argument message builder.
         """
         if not self.verbose:
             return
-        label = f"{prefix} · {step}" if prefix else step
-        width = 22 if prefix else 18
-        dur = f"{elapsed_s * 1000:7.1f} ms" if elapsed_s < 1.0 else f"{elapsed_s:8.2f} s"
-        metrics_str = ", ".join(
-            f"{k}={int(v):,}" if isinstance(v, numbers.Integral) and not isinstance(v, bool) else f"{k}={v}"
-            for k, v in (metrics or {}).items()
-        )
-        suffix = f"  ({metrics_str})" if metrics_str else ""
-        clear = "\r\033[2K" if self.is_tty_stderr() else ""
-        with self.stderr_color():
-            self.msg(f"{clear}  {Colors.cyan(f'{label:<{width}}')} {dur}{suffix}")
+        resolved: str | None
+        if msg is None or isinstance(msg, str):
+            resolved = msg
+        elif not self.agent_mode and not AgentResult.is_capturing():
+            with Colors.for_stream("stderr"):
+                resolved = msg()
+        else:
+            resolved = msg()
 
-    def emit_box(self, title: str, lines: Sequence[str], *, enabled: bool = True) -> None:
-        r"""Emit a rounded summary panel to `stderr` in verbose mode when `enabled` is `True`.
-
-        Args:
-            title (str): Box header title.
-            lines (Sequence[str]): Body lines rendered inside the box.
-            enabled (bool): Skip rendering when `False` (for example when output is piped downstream).
-        """
-        if not enabled or not self.verbose:
+        if (sink := AgentResult._ACTIVE_MESSAGE_SINK.get()) is not None:
+            if resolved is not None:
+                sink.append(AgentMessage(level="info", text=Colors.strip_ansi(str(resolved)).strip()))
             return
-        clear = "\r\033[2K" if self.is_tty_stderr() else ""
-        with self.stderr_color():
-            self.msg(f"{clear}{Colors.box('\n'.join(lines), title=title)}")
-
-    @contextmanager
-    def live_status(
-        self,
-        initial: str,
-        *,
-        is_piped: bool = False,
-    ) -> Generator[tuple[Callable[[str], None] | None, Callable[[Any], None] | None]]:
-        r"""Manage a live `stderr` spinner and step-event callback, suppressing animation when piped.
-
-        When `is_piped=True` (`stdin` or `stdout` is a pipe) or `stderr` is not an interactive
-        TTY, suppresses the cursor-parking spinner and prefixes verbose step lines with the
-        stage name before `" · "` in `initial`. Otherwise runs an interactive spinner and
-        updates its label on each completed step.
-
-        Args:
-            initial (str): Initial status label (such as `"fetch · resolving"`).
-            is_piped (bool): Set `True` when `stdin` or `stdout` is attached to a pipe.
-
-        Yields:
-            tuple[Callable[[str], None] | None, Callable[[Any], None] | None]: A `(update_fn, on_step)`
-                pair where `update_fn` updates spinner text (or `None` when suppressed) and
-                `on_step` accepts any event exposing `.step`, `.elapsed_s`, and `.metrics`.
-        """
-        if is_piped or not self.is_tty_stderr():
-            prefix = initial.split(" · ", 1)[0] if is_piped else None
-
-            def _on_piped_step(ev: Any) -> None:
-                self.emit_step(ev.step, ev.elapsed_s, ev.metrics, prefix=prefix)
-
-            yield None, (_on_piped_step if self.verbose else None)
-            return
-
-        with self.spinner(initial) as sp:
-
-            def _on_tty_step(ev: Any) -> None:
-                sp.update(f"{ev.step} · complete")
-                if self.verbose:
-                    with sp._lock:
-                        self.emit_step(ev.step, ev.elapsed_s, ev.metrics)
-
-            yield sp.update, _on_tty_step
-
-    def msg(self, msg: str | None) -> None:
-        r"""Write a status message to standard error when verbose mode (`-V` / `--verbose`) is active.
-
-        In `--json` mode, records the message in the structured `messages` list instead of
-        writing to standard error.
-
-        Args:
-            msg (str | None): Message text to emit.
-        """
-        if self.verbose:
-            if (sink := AgentResult._ACTIVE_MESSAGE_SINK.get()) is not None and msg is not None:
-                sink.append(AgentMessage(level="info", text=Colors.strip_ansi(str(msg)).strip()))
-                return
-            StreamIO.write_err("" if msg is None else str(msg))
+        Spinner.write_err_line("" if resolved is None else str(resolved))
 
     def progress(self, iterable: Iterable[Any], msg: str) -> Iterable[Any]:
         r"""Yield items from an iterable while displaying a progress counter in verbose mode.

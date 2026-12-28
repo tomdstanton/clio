@@ -118,7 +118,7 @@ def test_spinner_sync_async_tty_agent_json_and_decorator(
     tty_out = tty_buf.getvalue()
     assert "\033[?25l" in tty_out
     assert "\033[?25h" in tty_out
-    assert "✔ Completed cleanly" in tty_out
+    assert "✔ Completed cleanly" in Colors.strip_ansi(tty_out)
 
     tty_err_buf = FakeTTY()
     with pytest.raises(ValueError, match="boom"):
@@ -126,7 +126,7 @@ def test_spinner_sync_async_tty_agent_json_and_decorator(
             raise ValueError("boom")
     err_tty_out = tty_err_buf.getvalue()
     assert "\033[?25h" in err_tty_out
-    assert "✖ Working" in err_tty_out
+    assert "✖ Working" in Colors.strip_ansi(err_tty_out)
 
     agent_buf = FakeTTY()
     with Spinner("Checking", stream=agent_buf, agent_mode=True, show_elapsed=False) as sp2:

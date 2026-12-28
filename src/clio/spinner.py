@@ -8,6 +8,7 @@ import threading
 import time
 import types
 from collections.abc import Callable
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import IO, Any, ClassVar, Self, cast
 
@@ -86,9 +87,13 @@ class Spinner:
         ```
     """
 
+    _ACTIVE: ClassVar[ContextVar[Spinner | None]] = ContextVar("_ACTIVE", default=None)
+
     __slots__ = (
+        "_active_token",
         "_agent_mode",
         "_config",
+        "_enabled",
         "_explicit_outcome",
         "_interactive",
         "_lock",
@@ -108,6 +113,7 @@ class Spinner:
         stream: IO[Any] | None = None,
         agent_mode: bool | None = None,
         show_elapsed: bool = True,
+        enabled: bool = True,
     ) -> None:
         r"""Initialize a terminal spinner.
 
@@ -117,24 +123,29 @@ class Spinner:
             stream (IO[Any] | None): Target output stream (defaults to `sys.stderr`).
             agent_mode (bool | None): Override `CLIO_AGENT=1` detection when provided.
             show_elapsed (bool): Whether to append elapsed seconds on completion.
+            enabled (bool): When `False`, entering and exiting is a silent no-op (no thread,
+                no cursor changes, no output) while `update()`, `succeed()`, and `fail()`
+                remain safe no-op calls.
         """
         self._message = message
         self._config = config
         self._stream = stream
         self._agent_mode = agent_mode
         self._show_elapsed = show_elapsed
+        self._enabled = enabled
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._start_ns: int = 0
         self._interactive: bool = False
+        self._active_token: Token[Spinner | None] | None = None
         self._explicit_outcome: tuple[bool, str] | None = None
 
     def _resolve_stream(self) -> IO[Any]:
         return sys.stderr if self._stream is None else self._stream
 
     def _is_interactive_tty(self, stream: IO[Any]) -> bool:
-        if AgentResult._ACTIVE_MESSAGE_SINK.get() is not None:
+        if AgentResult.is_capturing():
             return False
         is_agent = AgentResult.detect_agent_mode() if self._agent_mode is None else self._agent_mode
         if is_agent:
@@ -142,6 +153,20 @@ class Spinner:
         if os.environ.get("TERM") == "dumb":
             return False
         return hasattr(stream, "isatty") and stream.isatty()
+
+    @classmethod
+    def write_err_line(cls, text: str) -> None:
+        r"""Write a diagnostic line to `sys.stderr`, clearing and locking any active `Spinner` first.
+
+        Args:
+            text (str): Line text to write to `sys.stderr`.
+        """
+        active = cls._ACTIVE.get()
+        if active is not None and active._interactive and active._resolve_stream() is sys.stderr:
+            with active._lock:
+                StreamIO.write_err(f"\r\033[2K{text}")
+            return
+        StreamIO.write_err(text)
 
     def update(self, message: str) -> None:
         r"""Update the active spinner message text in a thread-safe manner.
@@ -179,17 +204,18 @@ class Spinner:
         style = self._config.style
         idx = 0
 
-        while not self._stop_event.is_set():
-            glyph = style(frames[idx % frame_count])
-            with self._lock:
-                msg = self._message
-                try:
-                    StreamIO.write(f"\r\033[2K{glyph} {msg}", stream, end=b"")
-                except OSError:
+        with Colors.for_stream(stream):
+            while not self._stop_event.is_set():
+                glyph = style(frames[idx % frame_count])
+                with self._lock:
+                    msg = self._message
+                    try:
+                        StreamIO.write(f"\r\033[2K{glyph} {msg}", stream, end=b"")
+                    except OSError:
+                        break
+                idx += 1
+                if self._stop_event.wait(interval):
                     break
-            idx += 1
-            if self._stop_event.wait(interval):
-                break
 
     def _format_elapsed(self) -> str:
         if not self._show_elapsed or self._start_ns == 0:
@@ -203,6 +229,10 @@ class Spinner:
         Returns:
             Self: Active spinner for calling `update()`, `succeed()`, or `fail()`.
         """
+        if not self._enabled:
+            self._interactive = False
+            self._active_token = None
+            return self
         self._start_ns = time.perf_counter_ns()
         self._stop_event.clear()
         self._explicit_outcome = None
@@ -212,6 +242,7 @@ class Spinner:
         if self._interactive:
             with self._lock:
                 StreamIO.write(b"\033[?25l", stream, end=b"")
+            self._active_token = type(self)._ACTIVE.set(self)
             self._thread = threading.Thread(
                 target=self._render_loop,
                 args=(stream,),
@@ -228,6 +259,8 @@ class Spinner:
         exc_tb: types.TracebackType | None,
     ) -> None:
         r"""Stop the spinner, restore the terminal cursor, and print the final status line."""
+        if not self._enabled:
+            return
         stream = self._resolve_stream()
         try:
             if self._interactive:
@@ -236,6 +269,9 @@ class Spinner:
                     self._thread.join(timeout=1.0)
                     self._thread = None
         finally:
+            if self._active_token is not None:
+                type(self)._ACTIVE.reset(self._active_token)
+                self._active_token = None
             if self._interactive:
                 with self._lock:
                     try:
@@ -258,8 +294,14 @@ class Spinner:
             sink.append(AgentMessage(level=level, text=f"{clean_msg}{elapsed_suffix}"))
             return
 
-        symbol = Colors.success(self._config.success_symbol) if ok else Colors.error(self._config.error_symbol)
-        styled_elapsed = Colors.muted(elapsed_suffix) if elapsed_suffix else ""
+        is_agent = AgentResult.detect_agent_mode() if self._agent_mode is None else self._agent_mode
+        if is_agent:
+            symbol = Colors.success(self._config.success_symbol) if ok else Colors.error(self._config.error_symbol)
+            styled_elapsed = Colors.muted(elapsed_suffix) if elapsed_suffix else ""
+        else:
+            with Colors.for_stream(stream):
+                symbol = Colors.success(self._config.success_symbol) if ok else Colors.error(self._config.error_symbol)
+                styled_elapsed = Colors.muted(elapsed_suffix) if elapsed_suffix else ""
         try:
             StreamIO.write(f"{symbol} {final_msg}{styled_elapsed}", stream)
         except OSError:
@@ -295,6 +337,7 @@ class Spinner:
         stream = self._stream
         agent_mode = self._agent_mode
         show_elapsed = self._show_elapsed
+        enabled = self._enabled
 
         if inspect.iscoroutinefunction(fn):
 
@@ -306,6 +349,7 @@ class Spinner:
                     stream=stream,
                     agent_mode=agent_mode,
                     show_elapsed=show_elapsed,
+                    enabled=enabled,
                 ):
                     return await fn(*args, **kwargs)
 
@@ -319,6 +363,7 @@ class Spinner:
                 stream=stream,
                 agent_mode=agent_mode,
                 show_elapsed=show_elapsed,
+                enabled=enabled,
             ):
                 return fn(*args, **kwargs)
 

@@ -4,9 +4,11 @@ import os
 import re
 import sys
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import ClassVar, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +87,12 @@ class Style:
         Returns:
             str: Styled text if `Colors.ENABLED` is active, otherwise original text.
         """
-        if not Colors.ENABLED or not self.prefix or not text:
+        if not Colors._ACTIVE_OVERRIDES:
+            if not Colors.ENABLED or not self.prefix or not text:
+                return text
+            return f"{self.prefix}{text}\033[0m"
+        ovr = Colors._STREAM_OVERRIDE.get()
+        if not (Colors.ENABLED if ovr is None else ovr) or not self.prefix or not text:
             return text
         return f"{self.prefix}{text}\033[0m"
 
@@ -186,6 +193,63 @@ class Colors:
     """
 
     ENABLED: ClassVar[bool]
+    _ACTIVE_OVERRIDES: ClassVar[int] = 0
+    _STREAM_OVERRIDE: ClassVar[ContextVar[bool | None]] = ContextVar("_STREAM_OVERRIDE", default=None)
+
+    @classmethod
+    def is_enabled(cls) -> bool:
+        r"""Return whether ANSI color output is active in the current execution context.
+
+        Checks any active [`for_stream`][clio.color.Colors.for_stream] override first and
+        falls back to `Colors.ENABLED`.
+
+        Returns:
+            bool: `True` when styling helpers should emit ANSI escape codes.
+        """
+        if cls._ACTIVE_OVERRIDES and (ovr := cls._STREAM_OVERRIDE.get()) is not None:
+            return ovr
+        return cls.ENABLED
+
+    @classmethod
+    @contextmanager
+    def for_stream(cls, stream: Any = "stderr") -> Generator[None]:
+        r"""Temporarily align ANSI color emission with a target stream (`"stderr"`, `"stdout"`, or file object).
+
+        Uses a thread- and async-task-local `ContextVar` so enabling ANSI colors for an
+        interactive `stderr` terminal (when `stdout` is piped) never mutates `stdout` color
+        state on other threads. Respects `NO_COLOR` and `TERM=dumb`.
+
+        Args:
+            stream (Any): Stream object or standard stream name (`"stderr"`, `"stdout"`, `"stdin"`).
+
+        Yields:
+            None: Active context with stream-appropriate ANSI color setting.
+        """
+        match stream:
+            case "stderr":
+                target: Any = sys.stderr
+            case None | "stdout":
+                target = sys.stdout
+            case "stdin":
+                target = sys.stdin
+            case _:
+                target = stream
+
+        current = cls.is_enabled()
+        if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+            desired = False
+        elif not current and hasattr(target, "isatty") and target.isatty():
+            desired = True
+        else:
+            desired = current
+
+        cls._ACTIVE_OVERRIDES += 1
+        token = cls._STREAM_OVERRIDE.set(desired)
+        try:
+            yield
+        finally:
+            cls._STREAM_OVERRIDE.reset(token)
+            cls._ACTIVE_OVERRIDES -= 1
 
     @staticmethod
     def _detect_color_support() -> bool:
@@ -297,7 +361,7 @@ class Colors:
         Returns:
             str: Styled text string, or original text if ANSI color is disabled or no styles are given.
         """
-        if not cls.ENABLED or not styles or not text:
+        if not cls.is_enabled() or not styles or not text:
             return text
         prefix = styles[0] if len(styles) == 1 else "".join(styles)
         if not prefix:
@@ -345,7 +409,7 @@ class Colors:
             banner = Colors.style("Deploying", fg=Colors.CYAN, bold=True)
             ```
         """
-        if not cls.ENABLED or not text:
+        if not cls.is_enabled() or not text:
             return text
         seq: list[str] = []
         if bold:

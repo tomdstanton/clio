@@ -1,5 +1,6 @@
 :root,
 [data-md-color-scheme="default"] {
+  --md-default-bg-color: #f9f7ec;
   --clio-chart-bg: #ffffff;
   --clio-chart-plot: #faf8ff;
   --clio-chart-grid: #e2e8f0;

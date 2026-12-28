@@ -3,7 +3,7 @@ site_url = "https://tomdstanton.github.io/clio/"
 site_name = "clio docs"
 site_description = "Fast, lightweight, agent-native CLI framework for modern Python"
 site_author = "Tom Stanton"
-copyright = "Copyright &copy; 2026 Tom Stanton — clio"
+copyright = "Copyright &copy; 2026 Tom Stanton, clio"
 
 repo_url = "https://github.com/tomdstanton/clio"
 repo_name = "tomdstanton/clio"
@@ -14,6 +14,9 @@ nav = [
     { "Home" = "index.md" },
     { "Architecture" = "architecture.md" },
     { "Performance Benchmarks" = "benchmarks.md" },
+  ] },
+  { "Tutorials" = [
+    { "Comparisons" = "tutorials/comparisons.md" },
   ] },
   { "Python API" = "reference" },
   { "Community" = [
@@ -78,7 +81,7 @@ toggle.name = "Switch to light mode"
 media = "(prefers-color-scheme: light)"
 scheme = "default"
 primary = "orange"
-accent = "red"
+accent = "amber"
 toggle.icon = "lucide/sun"
 toggle.name = "Switch to dark mode"
 
@@ -86,7 +89,7 @@ toggle.name = "Switch to dark mode"
 media = "(prefers-color-scheme: dark)"
 scheme = "slate"
 primary = "orange"
-accent = "red"
+accent = "amber"
 toggle.icon = "lucide/moon"
 toggle.name = "Switch to system preference"
 
@@ -144,7 +147,7 @@ exclude = ["index.md", "reference/**"]
 
 [project.plugins.llmstxt]
 enabled = true
-markdown_description = "clio (pyclio): Fast, lightweight, agent-native CLI framework for modern Python."
+markdown_description = "clio (pyclio): Turn Python functions and dataclasses into fast command-line tools, with zero dependencies."
 full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]
@@ -152,6 +155,9 @@ full_output = "llms-full.txt"
   { "index.md" = "clio Home, Quickstart, and Key Features" },
   { "architecture.md" = "100% class-encapsulated Python 3.14 architecture, DAG, and structural invariants" },
   { "benchmarks.md" = "Lifecycle micro-benchmark latency tables and frozen slotted dataclass footprints" },
+]
+"Tutorials" = [
+  { "tutorials/comparisons.md" = "Side-by-side examples comparing clio with argparse, Click, and Typer, plus when to choose each library" },
 ]
 "Python API" = [
   "reference/**/*.md",

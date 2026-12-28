@@ -1,6 +1,6 @@
 <div align="center">
-  <h1>clio</h1>
-  <p><b>Fast, lightweight, agent-native CLI framework for modern Python</b></p>
+  <img alt="clio" src="docs/assets/logo.svg" width="557" height="150">
+  <p><b>Turn Python functions and dataclasses into fast command-line tools, with zero dependencies</b></p>
   <p>
     <a href="https://github.com/tomdstanton/clio/actions/workflows/ci.yml"><img
     src="https://img.shields.io/github/actions/workflow/status/tomdstanton/clio/ci.yml?label=CI" alt="CI"></a>
@@ -16,24 +16,24 @@
 
 <img align="right" src="https://upload.wikimedia.org/wikipedia/commons/a/a2/Palestra_grande_di_pompei%2C_affreschi_di_Moregine%2C_primo_triclinio_%2C_IV_stile%2C_epoca_neroniana%2C_le_muse_03_clio.jpg" alt="Clio" width="200">
 
-**clio** (`pyclio`) turns ordinary Python functions, dataclasses, and classes into fast, polished command-line tools using the type hints and docstrings you already write, with **zero third-party runtime dependencies**.
+**clio** ([pyclio](https://pypi.org/project/pyclio/)) turns normal Python functions, [dataclasses](https://docs.python.org/3/library/dataclasses.html), and classes into fast, friendly command-line tools using the [type hints](https://docs.python.org/3/library/typing.html) and [docstrings](https://peps.python.org/pep-0257/) you already write, with **zero third-party dependencies**.
 
-A single command definition serves both people and automation. Interactive terminals get clean help panels, typo suggestions, and progress spinners; scripts and AI coding agents get structured `--json` output, `--dry-run` argument validation, `--schema` JSON Schemas, and Markdown / `SKILL.md` docs out of the box. You can also run any existing Python function directly from the terminal with the built-in `clio` runner, no boilerplate or file edits required.
+When you run a tool in your terminal, you get clear help boxes, helpful suggestions when you mistype an option, and built-in progress [spinners](https://tomdstanton.github.io/clio/reference/clio/spinner/#clio.spinner.Spinner). You can also run any existing Python function straight from the terminal without editing the file, and turn on optional flags like `--json` and `--dry-run` whenever a script or AI assistant needs structured output.
 
 <br clear="right"/>
 
 ## Motivation
 
-Building a command-line interface in Python has long meant choosing between two frustrations:
+Building a command-line tool in Python usually forces an annoying choice:
 
-- **`argparse`** ships with Python and starts fast, but requires repetitive boilerplate that duplicates your function signatures, types, defaults, and help text.
-- **Type-driven frameworks** like `click`, `typer`, and `cyclopts` eliminate that boilerplate, but pull in large third-party dependency trees (`click`, `rich`, `attrs`, and more) that bloat environments and add noticeable cold-startup lag on every command invocation.
+- [argparse](https://docs.python.org/3/library/argparse.html) comes built into Python and starts quickly, yet makes you write repetitive setup code that duplicates your function's parameter names, types, default values, and help text by hand.
+- Third-party libraries like [Click](https://click.palletsprojects.com/), [Typer](https://typer.tiangolo.com/), and [Cyclopts](https://cyclopts.readthedocs.io/) cut down that repetition, yet pull in extra packages (such as [Rich](https://rich.readthedocs.io/)) that add more dependencies to manage and slow down startup every time someone runs your tool.
 
-Python 3.14 finally introduced built-in deferred type-hint inspection in the standard library. `clio` builds directly on modern Python so you get concise, type-safe CLIs, along with first-class structured output for automation and AI agents, with zero runtime dependencies and near-instant startup.
+Python 3.14 added fast, built-in [type-hint inspection](https://docs.python.org/3/library/annotationlib.html) to the [standard library](https://docs.python.org/3/library/index.html). clio builds directly on modern Python so you get clean, readable command-line tools with near-instant startup and nothing extra to install. See the [Comparisons](https://tomdstanton.github.io/clio/tutorials/comparisons/) tutorial for side-by-side examples with [argparse](https://docs.python.org/3/library/argparse.html), [Click](https://click.palletsprojects.com/), and [Typer](https://typer.tiangolo.com/).
 
 ## Installation
 
-Requires **Python 3.14+**:
+Requires **Python 3.14+**. Install from [PyPI](https://pypi.org/project/pyclio/) with [uv](https://docs.astral.sh/uv/) or [pip](https://pip.pypa.io/):
 
 ```bash
 uv add pyclio
@@ -41,13 +41,14 @@ uv add pyclio
 pip install pyclio
 ```
 
-`clio` keeps its top-level package empty (`__init__.py` is `0` bytes), so import symbols directly from their defining submodule (`from clio.cli import Cli`, `from clio.arg import Arg`, `from clio.command import Command`, `from clio.spinner import Spinner`).
+> [!TIP]
+> **Explicit submodule imports:** clio keeps `__init__.py` empty (0 bytes) on purpose, so importing one class never slows down startup by loading the rest of the library. Import classes directly from their defining module, such as [Cli](https://tomdstanton.github.io/clio/reference/clio/cli/#clio.cli.Cli) (`from clio.cli import Cli`), [Arg](https://tomdstanton.github.io/clio/reference/clio/arg/#clio.arg.Arg), [Command](https://tomdstanton.github.io/clio/reference/clio/command/#clio.command.Command), and [Spinner](https://tomdstanton.github.io/clio/reference/clio/spinner/#clio.spinner.Spinner).
 
 ## Basic Usage
 
-### 1. Turn a plain typed function into a CLI
+### 1. Turn a function into a command-line tool
 
-Write a normal Python function with type hints and a docstring, then hand it to `Cli`:
+Write a normal Python function with [type hints](https://docs.python.org/3/library/typing.html) and a [docstring](https://peps.python.org/pep-0257/), then pass it to [Cli](https://tomdstanton.github.io/clio/reference/clio/cli/#clio.cli.Cli):
 
 ```python
 from clio.cli import Cli
@@ -77,12 +78,13 @@ python greet.py Alice --times 2 --shout
 python greet.py --help
 ```
 
-### 2. Subcommands, `@dataclass` configs, and `Arg` options
+### 2. Group subcommands and share settings with a dataclass
 
-Group related commands with `Command` subclasses, add short flags or environment-variable defaults with `Arg(...)`, and pass `@dataclass` configs whose fields automatically unpack into CLI options:
+Organize larger tools into [Command](https://tomdstanton.github.io/clio/reference/clio/command/#clio.command.Command) subclasses, customize short flags with [Arg](https://tomdstanton.github.io/clio/reference/clio/arg/#clio.arg.Arg), and group reusable options inside a standard Python [dataclass](https://docs.python.org/3/library/dataclasses.html). Every field in the dataclass automatically becomes a command-line option:
 
 ```python
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated
 
 from clio.arg import Arg
@@ -91,62 +93,75 @@ from clio.command import Command
 
 
 @dataclass(frozen=True, slots=True)
-class ServerConfig:
-    """HTTP server settings."""
+class TableOptions:
+    """Shared settings for reading delimited text files.
 
-    host: str = "127.0.0.1"
-    port: Annotated[int, Arg(short="-p", env="PORT")] = 8080
+    Args:
+        delimiter: Character separating columns in each row.
+        skip_header: Exclude the first line from the row count.
+    """
+
+    delimiter: Annotated[str, Arg(short="-d")] = ","
+    skip_header: bool = False
 
 
-class ServeCommand(Command):
-    """Start the web server."""
+class SummarizeCommand(Command):
+    """Count rows and columns in a delimited text file."""
 
-    name = "serve"
+    name = "summarize"
 
-    def __call__(self, config: ServerConfig, *, workers: Annotated[int, Arg(short="-w")] = 4) -> dict[str, object]:
-        print(f"Listening on http://{config.host}:{config.port} ({workers} workers)")
-        return {"host": config.host, "port": config.port, "workers": workers}
+    def __call__(self, path: Path, options: TableOptions) -> dict[str, int]:
+        """Read a table file and print its dimensions.
+
+        Args:
+            path: Path to the input text file.
+            options: Table formatting settings.
+        """
+        lines = path.read_text(encoding="utf-8").splitlines()
+        columns = len(lines[0].split(options.delimiter)) if lines else 0
+        rows = max(0, len(lines) - int(options.skip_header))
+        print(f"{path.name}: {rows} rows, {columns} columns")
+        return {"rows": rows, "columns": columns}
 
 
 if __name__ == "__main__":
-    Cli(prog="webctl", version="0.1.0", commands=[ServeCommand], enable_agent_flags=True).run()
+    Cli(prog="tabletool", version="0.1.0", commands=[SummarizeCommand], enable_agent_flags=True).run()
 ```
 
 ```bash
-python webctl.py serve --host 0.0.0.0 -p 9000 -w 8
+python tabletool.py summarize sales.csv -d ";" --skip-header
 ```
 
-### 3. Zero-edit `clio` runner and AI agent flags
+### 3. Run existing Python files, plus flags for scripts and AI tools
 
-Run any existing Python script, function, dataclass, or module directly from the terminal without importing `clio`, and use built-in flags whenever scripts or AI agents need structured output:
+You can call any existing Python function, dataclass, or module straight from the terminal without even importing clio. When a script or AI assistant needs machine-readable output, clio also provides optional flags out of the box:
 
 ```bash
-# Call any Python function directly from a file or installed module
+# Run any Python function directly from a file or installed module
 clio greet.py:greet Alice --times 2 --shout
 
-# Validate and inspect parsed arguments without side effects
-clio webctl.py serve -p 9000 --dry-run
+# Check parsed arguments without running the command
+python tabletool.py summarize sales.csv -d ";" --dry-run
 
-# Emit compact UTF-8 JSON envelopes, JSON Schemas, or Markdown/SKILL.md docs
-clio webctl.py serve -p 9000 --json
-clio webctl.py --schema
-clio webctl.py --skill > SKILL.md
+# Output structured JSON, a JSON Schema, or Markdown documentation
+python tabletool.py summarize sales.csv --json
+python tabletool.py --schema
+python tabletool.py --skill > SKILL.md
 ```
 
 ## Design
 
-- **Zero runtime dependencies**: Built strictly on Python 3.14+'s standard library, nothing extra to install, version-pin, or import at startup.
-- **Lazy subcommand inspection**: Routing to a subcommand only evaluates the type hints and docstrings of the command you actually invoked, so large multi-command CLIs stay fast.
-- **Humans and AI agents from one definition**: Interactive terminals get readable boxed help, typo suggestions, and animated spinners; automated workflows get `--json`, `--dry-run`, `--schema`, `--help-md`, `--skill`, and compact `CLIO_AGENT=1` errors without maintaining separate interfaces.
-- **Binary-first UTF-8 and safe UNIX pipes**: Writes raw UTF-8 bytes directly to output streams (avoiding platform locale encoding quirks) and supports declarative `Arg(block_tty=...)` guards so `-` pipes don't hang waiting on a terminal keyboard or dump binary data onto a live terminal.
-- **Explicit submodule imports**: `clio/__init__.py` is intentionally empty (`0` bytes), keeping imports explicit and avoiding unnecessary work on startup.
+- **Nothing extra to install**: Uses only Python 3.14's [standard library](https://docs.python.org/3/library/index.html), so your tools stay light and never break when a third-party dependency updates.
+- **Fast startup, even with many subcommands**: clio only reads the [type hints](https://docs.python.org/3/library/typing.html) and [docstrings](https://peps.python.org/pep-0257/) of the single subcommand you actually run, leaving unused subcommands untouched (see [Benchmarks](https://tomdstanton.github.io/clio/benchmarks/)).
+- **Friendly for people and scripts alike**: One command definition gives people readable help boxes, typo hints, and animated [spinners](https://tomdstanton.github.io/clio/reference/clio/spinner/#clio.spinner.Spinner), while giving scripts and AI assistants `--json`, `--dry-run`, [JSON Schema](https://json-schema.org/) output (`--schema`), [Markdown](https://daringfireball.net/projects/markdown/) docs (`--help-md` and `--skill`), and concise errors when `CLIO_AGENT=1` is set.
+- **Safe with pipes and files**: Writes consistent [UTF-8](https://en.wikipedia.org/wiki/UTF-8) text across operating systems, exits cleanly when output is piped into tools like `head`, and lets [Arg](https://tomdstanton.github.io/clio/reference/clio/arg/#clio.arg.Arg) prevent scripts from hanging on empty terminal input or printing raw binary data to your screen.
 
-See the [online documentation](https://tomdstanton.github.io/clio/) for architecture details, benchmarks, and the full Python API reference.
+Browse the [online documentation](https://tomdstanton.github.io/clio/) for [Comparisons](https://tomdstanton.github.io/clio/tutorials/comparisons/), [Architecture](https://tomdstanton.github.io/clio/architecture/), [Benchmarks](https://tomdstanton.github.io/clio/benchmarks/), and the full Python API reference.
 
 ## Roadmap
 
-`clio`'s roadmap is **guided by user demand** via [GitHub Issues](https://github.com/tomdstanton/clio/issues), while preserving zero third-party runtime dependencies and fast Python 3.14+ startup. Currently planned:
+clio's roadmap is **guided by user demand** through [GitHub Issues](https://github.com/tomdstanton/clio/issues), while keeping zero third-party dependencies and fast startup on Python 3.14+. Currently planned:
 
-- **Pydantic `BaseModel` compatibility** ,  zero-dependency recursive flag unpacking and automatic `--json` serialization for Pydantic models.
+- **[Pydantic](https://docs.pydantic.dev/) model support**: Turn [BaseModel](https://docs.pydantic.dev/latest/concepts/models/) fields into command-line options automatically and convert returned models to [JSON](https://www.json.org/) when `--json` is used, without adding any runtime dependencies.
 
-See [ROADMAP.md](https://github.com/tomdstanton/clio/blob/main/ROADMAP.md) for details or open an issue to suggest what should be built next.
+See [ROADMAP.md](https://github.com/tomdstanton/clio/blob/main/ROADMAP.md) for details, or open an issue to suggest what should be built next.

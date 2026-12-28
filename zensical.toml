@@ -16,6 +16,7 @@ nav = [
     { "Performance Benchmarks" = "benchmarks.md" },
   ] },
   { "Tutorials" = [
+    { "Real-World Examples" = "tutorials/examples.md" },
     { "Comparisons" = "tutorials/comparisons.md" },
   ] },
   { "Python API" = "reference" },
@@ -33,6 +34,7 @@ extra_css = [
 ]
 extra_javascript = [
   "javascripts/xy-mount.js",
+  "javascripts/termynal-mount.js",
 ]
 
 [project.theme]
@@ -149,7 +151,7 @@ exclude = ["index.md", "reference/**"]
 
 [project.plugins.llmstxt]
 enabled = true
-markdown_description = "clio (pyclio): Turn Python functions and dataclasses into fast command-line tools, with zero dependencies."
+markdown_description = "clio (pyclio): Fast, lightweight, agent-native CLI framework for modern Python."
 full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]
@@ -159,6 +161,7 @@ full_output = "llms-full.txt"
   { "benchmarks.md" = "Lifecycle micro-benchmark latency tables and frozen slotted dataclass footprints" },
 ]
 "Tutorials" = [
+  { "tutorials/examples.md" = "Real-world command-line examples for CSV/TSV inspection, batch file archiving with progress bars and spinners, and zero-edit script execution" },
   { "tutorials/comparisons.md" = "Side-by-side examples comparing clio with argparse, Click, and Typer, plus when to choose each library" },
 ]
 "Python API" = [
@@ -238,3 +241,9 @@ pymdownx.tabbed.combine_header_slug = true
 pymdownx.tasklist.custom_checkbox = true
 pymdownx.tilde = {}
 zensical.extensions.preview = { targets = { include = ["*"] } }
+
+[project.markdown_extensions.termynal]
+include_assets = false
+title = "bash"
+buttons = "macos"
+prompt_literal_start = ["$"]

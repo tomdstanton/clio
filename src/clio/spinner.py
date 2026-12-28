@@ -88,6 +88,7 @@ class Spinner:
     """
 
     _ACTIVE: ClassVar[ContextVar[Spinner | None]] = ContextVar("_ACTIVE", default=None)
+    _LIVE_WRITER: ClassVar[ContextVar[Callable[[str], None] | None]] = ContextVar("_LIVE_WRITER", default=None)
 
     __slots__ = (
         "_active_token",
@@ -98,11 +99,13 @@ class Spinner:
         "_interactive",
         "_lock",
         "_message",
+        "_paused_count",
         "_show_elapsed",
         "_start_ns",
         "_stop_event",
         "_stream",
         "_thread",
+        "_transient",
     )
 
     def __init__(
@@ -114,6 +117,7 @@ class Spinner:
         agent_mode: bool | None = None,
         show_elapsed: bool = True,
         enabled: bool = True,
+        transient: bool = False,
     ) -> None:
         r"""Initialize a terminal spinner.
 
@@ -126,6 +130,8 @@ class Spinner:
             enabled (bool): When `False`, entering and exiting is a silent no-op (no thread,
                 no cursor changes, no output) while `update()`, `succeed()`, and `fail()`
                 remain safe no-op calls.
+            transient (bool): When `True`, erase the spinner on clean completion without
+                printing a final `✔` line (still emits `✖` on failure).
         """
         self._message = message
         self._config = config
@@ -133,11 +139,13 @@ class Spinner:
         self._agent_mode = agent_mode
         self._show_elapsed = show_elapsed
         self._enabled = enabled
+        self._transient = transient
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._start_ns: int = 0
         self._interactive: bool = False
+        self._paused_count: int = 0
         self._active_token: Token[Spinner | None] | None = None
         self._explicit_outcome: tuple[bool, str] | None = None
 
@@ -156,17 +164,35 @@ class Spinner:
 
     @classmethod
     def write_err_line(cls, text: str) -> None:
-        r"""Write a diagnostic line to `sys.stderr`, clearing and locking any active `Spinner` first.
+        r"""Write a diagnostic line to `sys.stderr`, coordinating with any active `Progress` or `Spinner`.
 
         Args:
             text (str): Line text to write to `sys.stderr`.
         """
+        if (writer := cls._LIVE_WRITER.get()) is not None:
+            writer(text)
+            return
         active = cls._ACTIVE.get()
         if active is not None and active._interactive and active._resolve_stream() is sys.stderr:
             with active._lock:
                 StreamIO.write_err(f"\r\033[2K{text}")
             return
         StreamIO.write_err(text)
+
+    def pause(self) -> None:
+        r"""Temporarily suspend background frame redraws and clear the current line."""
+        with self._lock:
+            self._paused_count += 1
+            if self._interactive and self._paused_count == 1:
+                try:
+                    StreamIO.write(b"\r\033[2K", self._resolve_stream(), end=b"")
+                except OSError:
+                    pass
+
+    def resume(self) -> None:
+        r"""Resume background frame redraws after a matching [`pause`][clio.spinner.Spinner.pause] call."""
+        with self._lock:
+            self._paused_count = max(0, self._paused_count - 1)
 
     def update(self, message: str) -> None:
         r"""Update the active spinner message text in a thread-safe manner.
@@ -208,11 +234,12 @@ class Spinner:
             while not self._stop_event.is_set():
                 glyph = style(frames[idx % frame_count])
                 with self._lock:
-                    msg = self._message
-                    try:
-                        StreamIO.write(f"\r\033[2K{glyph} {msg}", stream, end=b"")
-                    except OSError:
-                        break
+                    if self._paused_count == 0:
+                        msg = self._message
+                        try:
+                            StreamIO.write(f"\r\033[2K{glyph} {msg}", stream, end=b"")
+                        except OSError:
+                            break
                 idx += 1
                 if self._stop_event.wait(interval):
                     break
@@ -236,6 +263,7 @@ class Spinner:
         self._start_ns = time.perf_counter_ns()
         self._stop_event.clear()
         self._explicit_outcome = None
+        self._paused_count = 0
         stream = self._resolve_stream()
         self._interactive = self._is_interactive_tty(stream)
 
@@ -285,6 +313,9 @@ class Spinner:
             else:
                 ok = exc_type is None
                 final_msg = self._message
+
+        if self._transient and ok:
+            return
 
         elapsed_suffix = self._format_elapsed()
         sink = AgentResult._ACTIVE_MESSAGE_SINK.get()
@@ -338,6 +369,7 @@ class Spinner:
         agent_mode = self._agent_mode
         show_elapsed = self._show_elapsed
         enabled = self._enabled
+        transient = self._transient
 
         if inspect.iscoroutinefunction(fn):
 
@@ -350,6 +382,7 @@ class Spinner:
                     agent_mode=agent_mode,
                     show_elapsed=show_elapsed,
                     enabled=enabled,
+                    transient=transient,
                 ):
                     return await fn(*args, **kwargs)
 
@@ -364,6 +397,7 @@ class Spinner:
                 agent_mode=agent_mode,
                 show_elapsed=show_elapsed,
                 enabled=enabled,
+                transient=transient,
             ):
                 return fn(*args, **kwargs)
 

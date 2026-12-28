@@ -18,6 +18,7 @@ from clio.docstr import DocstringParser
 from clio.help import HelpFormatter
 from clio.markdown import MarkdownWriter
 from clio.parser import CliError, EagerAction, ParseError, ScanPlan, ScanResult
+from clio.progress import Progress, ProgressConfig
 from clio.spinner import Spinner, SpinnerConfig
 
 
@@ -517,6 +518,7 @@ class Cli:
         stream: IO[Any] | None = None,
         show_elapsed: bool = True,
         enabled: bool = True,
+        transient: bool = False,
     ) -> Spinner:
         r"""Create a progress [`Spinner`][clio.spinner.Spinner] that inherits this CLI's `agent_mode` setting.
 
@@ -526,6 +528,7 @@ class Cli:
             stream (IO[Any] | None): Output stream to write to (defaults to `sys.stderr`).
             show_elapsed (bool): Append elapsed seconds when the spinner finishes.
             enabled (bool): When `False`, returns a silent no-op spinner (safe `.update()`, zero output).
+            transient (bool): When `True`, erase the spinner on clean completion without printing `✔`.
 
         Returns:
             Spinner: Ready-to-use context manager and decorator spinner.
@@ -537,6 +540,7 @@ class Cli:
             agent_mode=self._agent_mode_override,
             show_elapsed=show_elapsed,
             enabled=enabled,
+            transient=transient,
         )
 
     def format_usage(self) -> str:
@@ -1313,40 +1317,52 @@ class Cli:
             return
         Spinner.write_err_line("" if resolved is None else str(resolved))
 
-    def progress(self, iterable: Iterable[Any], msg: str) -> Iterable[Any]:
-        r"""Yield items from an iterable while displaying a progress counter in verbose mode.
+    def progress[T = Any](
+        self,
+        description: str = "",
+        iterable: Iterable[T] | None = None,
+        *,
+        total: int | None = None,
+        unit: str = "",
+        transient: bool = True,
+        min_interval_s: float | None = None,
+        config: ProgressConfig = ProgressConfig.DEFAULT,
+        stream: IO[Any] | None = None,
+        enabled: bool = True,
+    ) -> Progress[T]:
+        r"""Create a zero-thread [`Progress`][clio.progress.Progress] bar inheriting this CLI's `agent_mode`.
+
+        Works both as a callback-driven context manager (`with cli.progress("Downloading", total=n) as bar:`)
+        and as an iterable wrapper (`for item in cli.progress("Loading", items):`). Automatically becomes a
+        silent zero-overhead no-op when the target stream is not a TTY, in `CLIO_AGENT=1` mode, or under
+        `--json` capture.
 
         Args:
-            iterable (Iterable[Any]): Items to iterate over.
-            msg (str): Prefix label printed before the `current/total` counter.
+            description (str): Short label displayed at the start of the progress line.
+            iterable (Iterable[T] | None): Optional iterable wrapped when iterating with `for`.
+            total (int | None): Total expected units (auto-inferred from `len(iterable)` when sized).
+            unit (str): Unit suffix (`"B"` enables automatic byte scaling and speed formatting).
+            transient (bool): When `True` (default), erase the bar cleanly on exit.
+            min_interval_s (float | None): Minimum seconds between redraws (defaults to `config.min_interval_s`).
+            config (ProgressConfig): Bar glyphs, width, styles, and default cadence.
+            stream (IO[Any] | None): Target output stream (defaults to `sys.stderr`).
+            enabled (bool): Set `False` (e.g. `enabled=cli.verbose`) to disable regardless of TTY status.
 
-        Yields:
-            Any: Each item from `iterable` unchanged.
+        Returns:
+            Progress[T]: Ready-to-use context manager and iterable progress bar.
         """
-        if not self.verbose:
-            yield from iterable
-            return
-
-        try:
-            total: int | str = len(iterable)  # type: ignore
-        except TypeError:
-            total = "?"
-
-        if (sink := AgentResult._ACTIVE_MESSAGE_SINK.get()) is not None:
-            sink.append(AgentMessage(level="info", text=f"{Colors.strip_ansi(msg).strip()} ({total})"))
-            yield from iterable
-            return
-
-        if self.agent_mode:
-            StreamIO.write_err(f"{msg} ({total})")
-            yield from iterable
-            return
-
-        for i, item in enumerate(iterable, start=1):
-            StreamIO.write_err(f"\r{msg} {i}/{total}", end=b"")
-            yield item
-
-        StreamIO.write_err(b"")
+        return Progress(
+            description,
+            iterable,
+            total=total,
+            unit=unit,
+            transient=transient,
+            min_interval_s=min_interval_s,
+            config=config,
+            stream=stream,
+            agent_mode=self._agent_mode_override,
+            enabled=enabled,
+        )
 
     def open_file(self, file: str | os.PathLike[str], mode: str = "rb") -> IO[Any]:
         r"""Open a filesystem path or standard stream (`"-"`, `"stdin"`, `"stdout"`) with automatic cleanup.

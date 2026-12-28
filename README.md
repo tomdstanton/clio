@@ -1,6 +1,6 @@
 <div align="center">
   <img alt="clio" src="docs/assets/logo.svg" width="557" height="150">
-  <p><b>Turn Python functions and dataclasses into fast command-line tools, with zero dependencies</b></p>
+  <p><b>Fast, lightweight, agent-native CLI framework for modern Python</b></p>
   <p>
     <a href="https://github.com/tomdstanton/clio/actions/workflows/ci.yml"><img
     src="https://img.shields.io/github/actions/workflow/status/tomdstanton/clio/ci.yml?label=CI" alt="CI"></a>
@@ -73,9 +73,30 @@ if __name__ == "__main__":
     Cli(prog="greet", command=greet).run()
 ```
 
-```bash
-python greet.py Alice --times 2 --shout
-python greet.py --help
+<!-- termynal -->
+
+```console
+$ python greet.py Alice --times 2 --shout
+HELLO, ALICE!
+HELLO, ALICE!
+$ python greet.py --help
+usage: greet [options] NAME
+
+Greet someone from the terminal.
+
+╭─ Positional arguments ─────────────────────────────────────────────────╮
+│ *  name  TEXT               Person to greet.                           │
+╰────────────────────────────────────────────────────────────────────────╯
+╭─ Options ──────────────────────────────────────────────────────────────╮
+│    --times  INT             Number of times to repeat the greeting.    │
+│                             [default: 1]                               │
+│    --shout                  Print the greeting in uppercase.           │
+│                             [default: False]                           │
+╰────────────────────────────────────────────────────────────────────────╯
+╭─ 🌎 Global options ────────────────────────────────────────────────────╮
+│    --help     -h            Show this help message and exit            │
+│    --verbose  -V            Enable verbose output/progress             │
+╰────────────────────────────────────────────────────────────────────────╯
 ```
 
 ### II. Group subcommands and share settings with a dataclass
@@ -128,25 +149,38 @@ if __name__ == "__main__":
     Cli(prog="tabletool", version="0.1.0", commands=[SummarizeCommand], enable_agent_flags=True).run()
 ```
 
-```bash
-python tabletool.py summarize sales.csv -d ";" --skip-header
+<!-- termynal -->
+
+```console
+$ python tabletool.py summarize sales.csv -d ";" --skip-header
+sales.csv: 128 rows, 5 columns
+$ python tabletool.py summarize sales.csv --delmiter ";"
+usage: tabletool summarize [options] PATH
+Try 'tabletool summarize --help' for help.
+
+╭─ Error ────────────────────────────────────────────────────────────────╮
+│ unrecognized arguments: --delmiter                                     │
+│ 💡 Did you mean '--delimiter'?                                         │
+╰────────────────────────────────────────────────────────────────────────╯
 ```
 
 ### III. Run existing Python files, plus flags for scripts and AI tools
 
 You can call any existing Python function, dataclass, or module straight from the terminal without even importing clio. When a script or AI assistant needs machine-readable output, clio also provides optional flags out of the box:
 
-```bash
+<!-- termynal -->
+
+```console
 # Run any Python function directly from a file or installed module
-clio greet.py:greet Alice --times 2 --shout
-
+$ clio greet.py:greet Alice --times 2 --shout
+HELLO, ALICE!
+HELLO, ALICE!
 # Check parsed arguments without running the command
-python tabletool.py summarize sales.csv -d ";" --dry-run
-
-# Output structured JSON, a JSON Schema, or Markdown documentation
-python tabletool.py summarize sales.csv --json
-python tabletool.py --schema
-python tabletool.py --skill > SKILL.md
+$ python tabletool.py summarize sales.csv -d ";" --dry-run
+{"ok":true,"command":"summarize","dry_run":true,"arguments":{"path":"sales.csv","options":{"delimiter":";","skip_header":false}},"messages":[],"error":null}
+# Output structured JSON from the exact same command
+$ python tabletool.py summarize sales.csv --json
+{"ok":true,"command":"summarize","result":{"rows":128,"columns":5},"messages":[{"level":"stdout","text":"sales.csv: 128 rows, 5 columns"}],"error":null}
 ```
 
 ## Design
@@ -156,7 +190,7 @@ python tabletool.py --skill > SKILL.md
 - **Friendly for people and scripts alike**: One command definition gives people readable help boxes, typo hints, and animated [spinners](https://tomdstanton.github.io/clio/reference/clio/spinner/#clio.spinner.Spinner), while giving scripts and AI assistants `--json`, `--dry-run`, [JSON Schema](https://json-schema.org/) output (`--schema`), [Markdown](https://daringfireball.net/projects/markdown/) docs (`--help-md` and `--skill`), and concise errors when `CLIO_AGENT=1` is set.
 - **Safe with pipes and files**: Writes consistent [UTF-8](https://en.wikipedia.org/wiki/UTF-8) text across operating systems, exits cleanly when output is piped into tools like `head`, and lets [Arg](https://tomdstanton.github.io/clio/reference/clio/arg/#clio.arg.Arg) prevent scripts from hanging on empty terminal input or printing raw binary data to your screen.
 
-Browse the [online documentation](https://tomdstanton.github.io/clio/) for [Comparisons](https://tomdstanton.github.io/clio/tutorials/comparisons/), [Architecture](https://tomdstanton.github.io/clio/architecture/), [Benchmarks](https://tomdstanton.github.io/clio/benchmarks/), and the full Python API reference.
+Browse the [online documentation](https://tomdstanton.github.io/clio/) for [Real-World Examples](https://tomdstanton.github.io/clio/tutorials/examples/), [Comparisons](https://tomdstanton.github.io/clio/tutorials/comparisons/), [Architecture](https://tomdstanton.github.io/clio/architecture/), [Benchmarks](https://tomdstanton.github.io/clio/benchmarks/), and the full Python API reference.
 
 ## Roadmap
 

@@ -1,4 +1,5 @@
 # Pure-Python 3.14 task runner (`just`)
+export TERMYNAL_PREPROCESSOR_PRIORITY := "30"
 
 # Default: formatting check, lint, typecheck, and architectural invariants
 default: lint arch

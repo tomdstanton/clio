@@ -146,12 +146,12 @@ def test_error_trapping_signals_files_and_logging(
 
     cli.verbose = False
     cli.msg("Hidden")
-    assert list(cli.progress([1, 2], "Work")) == [1, 2] and capsys.readouterr().err == ""
+    assert list(cli.progress("Work", [1, 2])) == [1, 2] and capsys.readouterr().err == ""
     cli.verbose = True
     cli.msg("Visible")
-    assert list(cli.progress((x for x in range(2)), "Stream")) == [0, 1]
+    assert list(cli.progress("Stream", (x for x in range(2)))) == [0, 1]
     err = capsys.readouterr().err
-    assert "Visible" in err and "Stream 1/?" in err and "Stream 2/?" in err
+    assert "Visible" in err and "Stream" not in err
 
 
 def test_single_command_hybrid_routing_and_empty_cli(

@@ -100,7 +100,7 @@ def test_clio_agent_env_mode_concise_errors_and_no_spinners(
 
         def __call__(self, count: int = 2) -> None:
             assert self.cli is not None
-            for _ in self.cli.progress(range(count), "Working"):
+            for _ in self.cli.progress("Working", range(count)):
                 pass
 
     cli = Cli(prog="agenttool", commands=[WorkCommand])
@@ -116,7 +116,7 @@ def test_clio_agent_env_mode_concise_errors_and_no_spinners(
 
     cli.run(["-V", "work", "--count", "3"])
     stderr_progress = capsys.readouterr().err
-    assert "Working (3)" in stderr_progress and "\r" not in stderr_progress
+    assert stderr_progress == ""
 
 
 def test_opt_in_agent_flags_json_dry_run_and_introspection(
@@ -148,7 +148,7 @@ def test_opt_in_agent_flags_json_dry_run_and_introspection(
             self.cli.msg("Starting build")
             print("build-stdout-line")
             print("build-stderr-line", file=sys.stderr)
-            for _ in self.cli.progress([1, 2], "Steps"):
+            for _ in self.cli.progress("Steps", [1, 2]):
                 pass
             if fail:
                 raise CliError("Build failed cleanly", exit_code=9)
@@ -171,7 +171,7 @@ def test_opt_in_agent_flags_json_dry_run_and_introspection(
     assert {"level": "info", "text": "Starting build"} in ok_payload["messages"]
     assert {"level": "stdout", "text": "build-stdout-line"} in ok_payload["messages"]
     assert {"level": "stderr", "text": "build-stderr-line"} in ok_payload["messages"]
-    assert any(m.level == "info" and "Steps (2)" in m.text for m in ok_res.messages)
+    assert not any("Steps" in m.text for m in ok_res.messages)
     assert ok_res.messages[0] == AgentMessage(level="info", text="Starting build")
 
     err_spec = AgentErrorSpec(message="bad", exit_code=2, usage="usage: x", suggestions=("--y",))

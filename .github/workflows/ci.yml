@@ -16,6 +16,7 @@ concurrency:
 
 env:
   FORCE_COLOR: "1"
+  TERMYNAL_PREPROCESSOR_PRIORITY: "30"
   UV_CACHE_DIR: /tmp/.uv-cache
 
 jobs:

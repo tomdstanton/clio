@@ -1,6 +1,6 @@
 ---
 title: clio
-description: "Turn Python functions and dataclasses into fast command-line tools, with zero dependencies"
+description: "Fast, lightweight, agent-native CLI framework for modern Python"
 author: Tom Stanton
 icon: lucide/terminal
 ---

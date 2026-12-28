@@ -159,3 +159,128 @@
 .clio-xy-chart {
   width: 100%;
 }
+
+[data-termynal] {
+  max-width: 100%;
+  overflow-x: auto;
+  background: #1c1814;
+  color: #f3ece0;
+  font-size: 0.8rem;
+  font-family: var(--md-code-font-family);
+  border: 1px solid rgba(224, 164, 88, 0.28);
+  border-radius: 0.25rem;
+  padding: 3.3rem 1.5rem 1.4rem;
+  margin: 1.25rem 0;
+  position: relative;
+  box-sizing: border-box;
+  box-shadow: 0 6px 20px rgba(24, 20, 17, 0.16);
+}
+
+[data-termynal][data-ty-macos]::before {
+  content: "";
+  position: absolute;
+  top: 14px;
+  left: 16px;
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #c94a38;
+  box-shadow: 20px 0 0 #d99b38, 40px 0 0 #5c9a4e;
+}
+
+[data-termynal][data-ty-windows]::before {
+  content: "";
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #c94a38;
+  box-shadow: -20px 0 0 #d99b38, -40px 0 0 #5c9a4e;
+}
+
+[data-termynal]::after {
+  content: "bash";
+  position: absolute;
+  top: 10px;
+  left: 0;
+  width: 100%;
+  text-align: center;
+  font-family: var(--md-text-font-family);
+  font-size: 0.78rem;
+  letter-spacing: 0.05em;
+  color: #a89b87;
+}
+
+[data-termynal][data-ty-title]::after {
+  content: attr(data-ty-title);
+}
+
+button[data-terminal-control] {
+  float: right;
+  text-align: right;
+  display: block;
+  color: #e0a458;
+  font-family: var(--md-code-font-family);
+  font-size: 0.75rem;
+  background: none !important;
+  border: none;
+  padding: 0 !important;
+  cursor: pointer;
+}
+
+button[data-terminal-control]:hover {
+  color: #f5c27a;
+}
+
+[data-ty] {
+  display: block;
+  line-height: 1.4;
+  white-space: pre;
+}
+
+[data-ty]::before {
+  content: "";
+  display: inline-block;
+  vertical-align: middle;
+}
+
+[data-ty="input"]::before,
+[data-ty-prompt]::before {
+  margin-right: 0.65em;
+  color: #e08b67;
+}
+
+[data-ty="input"]::before {
+  content: "$";
+}
+
+[data-ty][data-ty-prompt]::before {
+  content: attr(data-ty-prompt);
+}
+
+.termynal-comment {
+  color: #9a8d7a;
+  font-style: italic;
+}
+
+[data-ty="progress"] {
+  color: #e0a458;
+}
+
+[data-ty-cursor]::after {
+  content: attr(data-ty-cursor);
+  font-family: monospace;
+  margin-left: 0.35em;
+  color: #e0a458;
+  animation: clio-ty-blink 1s infinite;
+}
+
+@keyframes clio-ty-blink {
+  50% {
+    opacity: 0;
+  }
+}

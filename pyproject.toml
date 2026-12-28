@@ -32,6 +32,7 @@ docs = [
     "mkdocstrings[python]",
     "markdown-exec>=1.14.0",
     "xy>=0.0.11",
+    "termynal>=0.14.0",
 ]
 test = [
     "pytest>=8.0.0",

@@ -820,14 +820,18 @@ Real command-line tools often show progress while running for a person, yet need
 
 You can also run any existing Python function straight from the terminal using clio's built-in [Runner][clio.runner.Runner], without importing clio or adding `if __name__ == "__main__":` boilerplate:
 
-```bash
-# Call any existing function directly without editing the file
-clio greet.py:greet Alice --times 2 --shout
+<!-- termynal -->
 
-# Inspect parsed arguments or emit structured JSON and schemas
-python checker.py check a b --dry-run
-python checker.py check a b --json
-python checker.py --schema
+```console
+# Call any existing function directly without editing the file
+$ clio greet.py:greet Alice --times 2 --shout
+HELLO, ALICE!
+HELLO, ALICE!
+# Inspect parsed arguments or emit structured JSON
+$ python checker.py check a b --dry-run
+{"ok":true,"command":"check","dry_run":true,"arguments":{"items":["a","b"]},"messages":[],"error":null}
+$ python checker.py check a b --json
+{"ok":true,"command":"check","result":{"checked":2,"ok":true},"messages":[],"error":null}
 ```
 
 ## When to Choose Each

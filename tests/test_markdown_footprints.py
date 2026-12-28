@@ -14,6 +14,7 @@ from clio.help import HelpFormatter
 from clio.markdown import MarkdownWriter
 from clio.parser import OptionBinding, ScanPlan, ScanResult
 from clio.plan import CallPlan, CommandSpec, DataclassBinding
+from clio.progress import ProgressConfig
 from clio.runner import TargetSpec
 from clio.spinner import SpinnerConfig
 
@@ -199,13 +200,14 @@ def test_all_specs_are_frozen_and_slotted() -> None:
         (cmd_spec, "clio.plan"),
         (pkg_meta, "clio.cli"),
         (cli_cfg, "clio.cli"),
+        (ProgressConfig(), "clio.progress"),
         (SpinnerConfig(), "clio.spinner"),
         (TargetSpec.parse("path/to/script.py:my_fn"), "clio.runner"),
         (BoxStyle.ROUNDED, "clio.color"),
         (Style(fg=Colors.BRIGHT_CYAN, bold=True), "clio.color"),
     )
 
-    assert len(instances) == 16
+    assert len(instances) == 17
     for instance, expected_mod in instances:
         cls = type(instance)
         assert cls.__module__ == expected_mod

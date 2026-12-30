@@ -14,7 +14,7 @@
 
 ---
 
-<img align="right" src="https://upload.wikimedia.org/wikipedia/commons/a/a2/Palestra_grande_di_pompei%2C_affreschi_di_Moregine%2C_primo_triclinio_%2C_IV_stile%2C_epoca_neroniana%2C_le_muse_03_clio.jpg" alt="Clio" width="200">
+<a href="https://commons.wikimedia.org/wiki/File:Palestra_grande_di_pompei,_affreschi_di_Moregine,_primo_triclinio_,_IV_stile,_epoca_neroniana,_le_muse_03_clio.jpg" title="Clio (Moregine fresco, Pompeii), photo by Sailko, CC BY-SA 4.0"><img align="right" src="https://raw.githubusercontent.com/tomdstanton/clio/main/docs/assets/clio-fresco.jpg" alt="Clio" width="200"></a>
 
 **clio** ([pyclio](https://pypi.org/project/pyclio/)) turns normal Python functions, [dataclasses](https://docs.python.org/3/library/dataclasses.html), and classes into fast, friendly command-line tools using the [type hints](https://docs.python.org/3/library/typing.html) and [docstrings](https://peps.python.org/pep-0257/) you already write, with **zero third-party dependencies**.
 

@@ -129,7 +129,6 @@ languages = ["python"]
 
 [project.plugins.privacy]
 enabled = true
-assets_exclude = ["upload.wikimedia.org/*", "https://upload.wikimedia.org/*"]
 
 [project.plugins.social]
 enabled = true
